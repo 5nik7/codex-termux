@@ -1,4 +1,4 @@
-.TH CODEX-TERMUX 1 "2026-11-18" "codex-termux 0.4.4" "User Commands"
+.TH CODEX-TERMUX 1 "2026-12-01" "codex-termux 0.4.5" "User Commands"
 .SH NAME
 codex-termux \- run and maintain Codex in native Android Termux
 .SH SYNOPSIS
@@ -275,9 +275,16 @@ reads configuration or performs runtime/service discovery. Zsh describes
 backend-only options. Server/connect completion omits already-used single-use
 options, including short/long aliases, and stops at forwarding boundaries.
 Zsh separates commands, options, and enumerated values using standard completion
-tags, including nested management routes. The shell's completion preferences
-own candidate colors; inserted words and emitted scripts remain literal.
-The adapter does not change global styles or depend on Dots.
+tags, including nested management routes. In a shell running the Dots fzf-tab
+frontend, enable its completion colors for this command with this style.
+.PP
+.nf
+zstyle ':completion:*:*:codex\-termux:*' dots\-colors yes
+.fi
+.PP
+Dots styles candidate names, descriptions, separators, and the active group.
+Search matches the candidate name, and selecting it inserts the literal text.
+Set the same style to no for standard Zsh completion, the default.
 .SH PACKAGE INSTALLATION
 Run install.sh from a built checkout for a local installation.
 When no checkout is detected, it downloads published GitHub Release assets.
@@ -380,7 +387,12 @@ Termux installation prefix; package tools install below this prefix by default.
 Explicit executable override. Managed npm installation is disabled with an override.
 .TP
 .B CODEX_TERMUX_PROXY_ALLOW
-Comma-separated extra permitted proxy hostname trees.
+Comma-separated extra permitted proxy hostname trees. A CONNECT tunnel
+refusal with status 403 from this proxy means the requested hostname was
+rejected locally. For an external MCP server, add its hostname to the
+proxy_allow list in the wrapper configuration (for example,
+proxy_allow=mcp.example.com). A new foreground launch or a restart of a
+wrapper-backed service reads the updated setting.
 .TP
 .B CODEX_TERMUX_AUTO_UPDATE
 ask, notify, or off. Eligible interactive launches use cached npm update metadata.

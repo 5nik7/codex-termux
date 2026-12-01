@@ -3,6 +3,13 @@
 _codex_termux() {
   emulate -L zsh
   setopt localoptions noshwordsplit extendedglob
+  # Dots checks the registered provider while fzf-tab captures each match.
+  # Extend its pattern only for this call, including the first autoloaded Tab.
+  if (( ${IN_FZF_TAB:-0} && ${+_dots_completion_groups} && ${+_DOTS_COMPLETION_PROVIDERS} &&
+        ${+functions[_dots_completion_owned_context]} )) &&
+      zstyle -t ":completion:${curcontext}:" dots-colors; then
+    local _DOTS_COMPLETION_PROVIDERS="(${_DOTS_COMPLETION_PROVIDERS}|_codex-termux|_codex_termux)"
+  fi
   local cur=${words[CURRENT]} prev=${words[CURRENT-1]:-}
   local action='' sub='' word label i=2 j pending backend operation canonical choice
   local role=commands type array result=1

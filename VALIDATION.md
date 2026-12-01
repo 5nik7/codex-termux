@@ -1,5 +1,42 @@
 # Validation: codex-termux
 
+## 0.4.5 release verification — 2026-12-01 UTC
+
+`python3 -B tools/verify.py` passed all 138 tests (18 runtime, 35 wrapper,
+22 server, 14 runit, 13 presentation, 32 package, and 4 release). The
+completion audit checked 37 command contexts and 150 queries. Generated
+artifacts, documentation links, and `git diff --check` passed. Local groff
+was unavailable. The Ubuntu workflow installs groff and runs its render check.
+
+On native Android ARM64/Termux, the installed 0.4.4 completion opened the
+nested server menu without the configured Dots command color. Loading the
+0.4.5 candidate in a fresh interactive Zsh with the opt-in enabled rendered
+the same menu with that profile's command color.
+
+Real Zsh/fzf-tab checks at 40, 80, and 120 columns covered first Tab through
+autoload and explicit sourcing, command and option groups, backend values,
+name-only search with visible descriptions, group switching, cancellation,
+and exact insertion. Directory, symlink, and suffix colors followed
+`LS_COLORS`. A filename containing a space inserted with native quoting.
+Reloading Dots preserved the behavior. Turning the style off restored the
+ordinary menu and left the shared provider registry intact.
+The Dots external project menu regression passed with the opt-in absent.
+Stock fzf-tab also inserted the backend value correctly with the style set
+and no Dots renderer loaded.
+
+An owned Termux install of the published 0.4.4 source upgraded through its
+installed self-update command to the 0.4.5 candidate. The dry run retained the
+old pointer. The upgrade preserved the previous payload and installed the
+expected completion and manual byte-for-byte. Native mandoc rendering passed.
+All 18 Node tests also passed with umask 077. The separate native transport
+smoke used Codex 0.172.0, an isolated managed backend, and a fake credential.
+It passed detached-shell HUP, authenticated WebSocket initialization, proxy
+survival and host denial, argument parsing, and shutdown.
+
+The compatibility review retains the existing command grammar, options,
+proxy defaults, and Bash completion. The new Zsh style is opt-in and uses the
+active Dots fzf-tab renderer. No runtime or package dependency was added.
+
 ## 0.4.4 release verification — 2026-11-18 UTC
 
 A fresh `python3 -B tools/verify.py` run passed **137 tests**: 18 runtime,
