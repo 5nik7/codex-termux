@@ -1,17 +1,14 @@
-# codex-termux 0.4.3
+# codex-termux 0.4.5
 
 Run Codex's Linux npm build in **native Termux**, with Android DNS handled by
 native Node.js through a loopback proxy. No proot is required. Foreground
 launches use a temporary proxy; the opt-in managed app server owns its proxy.
 
-Version 0.4.3 gives Zsh completion separate command, option, and value groups
-throughout the wrapper command tree, so shell preferences can style them.
-The existing Termux runit service remains the default for server management
-and authenticated connections, resume, and fork. Existing launch, login,
-proxy, authentication recovery notices, and package/runtime management remain
-compatible.
-See the [release notes](docs/releases/v0.4.3.md) and
-[validation](VALIDATION.md) for evidence and remaining limitations.
+Version 0.4.5 adds opt-in Dots colors to Zsh fzf-tab completion for wrapper
+commands, options, and values. See [shell completion](#shell-completion) to
+enable it and [proxy and process behavior](#proxy-and-process-behavior) to
+allow an external MCP server through the Termux proxy.
+See the [release notes](docs/releases/v0.4.5.md) and [validation](VALIDATION.md).
 
 ## Connect to an existing termux-services server
 
@@ -296,9 +293,6 @@ separate from the automated fake-account transport tests:
 5. Check Ctrl+C during a request, continuation, normal exit, and server status.
    Then run `manage server stop --backend managed`; status should report stopped.
 
-These acceptance commands do not install the wrapper. Version 0.4.3 retains
-the service-management and human-output behavior described above.
-
 ## Install or update the wrapper package
 
 From a built checkout or the source ZIP extracted inside Termux's private home:
@@ -346,7 +340,7 @@ installation works before the first release. Afterward:
 codex-termux manage self-update --check   # wrapper version comparison only
 codex-termux manage self-update          # confirm and update every package file
 codex-termux manage self-update --dry-run
-codex-termux manage self-update --version 0.4.0
+codex-termux manage self-update --version 0.4.5
 codex-termux manage self-update --repair  # reinstall this version; repair links and manual index
 ```
 
@@ -713,15 +707,28 @@ compinit
 source ./completions/_codex-termux
 ```
 
-Try `codex-termux man<Tab>` or `codex-termux manage up<Tab>`. The default section
-heading uses cyan, with styled descriptions and plain inserted tokens. Existing
-Zsh description styles take precedence; `NO_COLOR` disables the default cyan.
-The completion function does not change global `zstyle` settings.
-Commands, options, and enumerated values use separate standard Zsh tags,
-including nested `manage server` and `manage config` routes. This lets shell
-completion styling, including Dots' semantic completion colors, distinguish
-them while inserted words stay literal. Shell preferences own candidate colors;
-wrapper report color flags do not override the completion menu.
+In a Dots Zsh session with its fzf-tab completion frontend active, enable the
+same completion colors for `codex-termux` with this command. To keep the
+preference across sessions, place it in your Zsh configuration.
+
+```zsh
+zstyle ':completion:*:*:codex-termux:*' dots-colors yes
+```
+
+Try `codex-termux <Tab>`, `codex-termux manage server <Tab>`, and
+`codex-termux connect --backend <Tab>` to see commands, options, and values.
+The Dots frontend supplies the palette and picker controls. It displays
+descriptions next to candidate names and matches your query against the names.
+In a menu with multiple groups, such as `codex-termux connect <Tab>`, use the
+configured group-switch keys (normally `<` and `>`) to highlight another group.
+Selecting a candidate inserts its literal text. Set the same style to `no`
+to return to standard Zsh completion for this command.
+
+The default uses standard Zsh completion tags throughout the wrapper command
+tree. This also works without Dots or fzf-tab. Existing Zsh description
+styles take precedence over the default cyan heading, and `NO_COLOR` disables
+that default. The shell controls completion colors independently of wrapper
+report flags.
 
 The package installs `_codex-termux` into `$PREFIX/share/zsh/site-functions`.
 Use the existing `fpath`/`compinit` setup if that directory is already registered.
@@ -753,7 +760,7 @@ output only; machine output and forwarded Codex output are never decorated.
 ```bash
 codex-termux --wrapper-color always --wrapper-banner always --help
 codex-termux --wrapper-color never --wrapper-banner never --help
-codex-termux --wrapper-version    # wrapper 0.4.0, no Node process
+codex-termux --wrapper-version    # wrapper 0.4.5, no Node process
 codex-termux --version            # original Codex --version behavior
 codex-termux --wrapper-info --json
 codex-termux --wrapper-dry-run chatgpt --sandbox danger-full-access
@@ -806,6 +813,26 @@ The per-launch proxy binds only `127.0.0.1` on a random port. It accepts CONNECT
 to `openai.com`, `chatgpt.com`, `oaistatic.com`, `oaiusercontent.com`, and their
 subdomains, plus explicitly allowed extras. Hostnames are matched on DNS label
 boundaries. Other HTTP methods and malformed CONNECT authorities are refused.
+
+If an external MCP server reports `Transport channel closed`, check the proxy
+response from a shell using the same proxy as the failing Codex process. A
+`CONNECT tunnel failed, response 403` from this proxy means the hostname was
+rejected before a request reached the MCP server. To allow a server you use,
+add its hostname (without a scheme, slash, or port) to `proxy_allow` in
+`~/.config/codex-termux/config` or your selected wrapper config. Here is a
+config entry for a server at `mcp.example.com`.
+
+```ini
+proxy_allow=mcp.example.com
+```
+
+If you already have a `proxy_allow` entry, append the hostname to its
+comma-separated list. The setting also permits subdomains of each listed host.
+Start a fresh foreground session to pick it up. If `codex-remote` launches the
+wrapper, finish active work and run
+`codex-termux manage server restart --backend runit --wait 30` from another
+Termux shell, then `codex-termux manage server check --backend runit` to
+verify the service endpoint. Check the MCP connection in Codex with `/mcp`.
 
 TLS remains end to end; no certificate verification is disabled. Node handles
 upstream DNS/TCP. The connect deadline covers establishment; established streaming

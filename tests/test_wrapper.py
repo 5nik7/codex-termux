@@ -655,6 +655,54 @@ printf '%s\n' "${COMPREPLY[@]}"
         print(f'Completion audit: {len(routes)} command contexts, {len(checked)} queries.', flush=True)
 
     @unittest.skipUnless(ZSH, 'Zsh is not installed')
+    def test_zsh_dots_colors_only_during_opted_in_fzf_capture(self):
+        script = r'''
+fpath=("${COMPLETION:h}" $fpath)
+if [[ $1 == autoload ]]; then
+  autoload -Uz _codex-termux
+  provider=_codex-termux
+else
+  source "$COMPLETION"
+  provider=_codex_termux
+fi
+words=(codex-termux connect --backend ''); CURRENT=${#words}
+curcontext=':complete:codex-termux:'
+IN_FZF_TAB=1
+typeset -A _dots_completion_groups
+_dots_completion_owned_context() { :; }
+_DOTS_COMPLETION_PROVIDERS='(_dots|_wttr)'
+_describe() {
+  [[ _dots == ${~_DOTS_COMPLETION_PROVIDERS} && _wttr == ${~_DOTS_COMPLETION_PROVIDERS} &&
+     _foreign != ${~_DOTS_COMPLETION_PROVIDERS} && $2 == values ]] || return 1
+  if [[ $provider == ${~_DOTS_COMPLETION_PROVIDERS} ]]; then print enabled; else print native; fi
+}
+check() {
+  "$provider" || exit 1
+  [[ $_DOTS_COMPLETION_PROVIDERS == '(_dots|_wttr)' ]] || exit 2
+}
+check
+zstyle ':completion:*:*:codex-termux:*' dots-colors yes
+check
+curcontext=':complete:foreign:'; check
+curcontext=':complete:codex-termux:'
+zstyle ':completion:*:*:codex-termux:*' dots-colors no
+check
+zstyle ':completion:*:*:codex-termux:*' dots-colors yes
+IN_FZF_TAB=0; check
+IN_FZF_TAB=1; unset _dots_completion_groups; check
+typeset -A _dots_completion_groups; unfunction _dots_completion_owned_context; check
+'''
+        for entry in ('autoload', 'source'):
+            with self.subTest(entry=entry):
+                result = subprocess.run(
+                    [ZSH, '-f', '-c', script, 'fixture', entry],
+                    env={**self.env, 'COMPLETION': str(ROOT / 'completions/_codex-termux')},
+                    cwd=self.home, capture_output=True, text=True, timeout=5)
+                self.assertEqual((result.returncode, result.stderr), (0, ''))
+                self.assertEqual(result.stdout.splitlines(), ['native', 'enabled'] + ['native'] * 5)
+        self.assertFalse(self.record.exists())
+
+    @unittest.skipUnless(ZSH, 'Zsh is not installed')
     def test_zsh_completion_candidates_with_real_zsh(self):
         script = r'''
 autoload -Uz compinit

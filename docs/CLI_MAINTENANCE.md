@@ -120,9 +120,13 @@ Keep command, option, and enumerated-value candidates in standard Zsh
 `commands`, `options`, and `values` tags. Split mixed menus into distinct groups;
 do not label every context as options. Determine values from the parser context,
 keep `_files` for filenames, and preserve literal insertion. Shell completion
-preferences own candidate colors, so adapters must not embed ANSI in candidates,
-require Dots, or change global `zstyle` settings. Existing description styles
-remain authoritative. This applies to root commands and every nested route.
+preferences own candidate colors. The standard path works in stock Zsh and
+honors the user's description styles. The optional
+`zstyle ':completion:*:*:codex-termux:*' dots-colors yes` lets an active,
+compatible Dots fzf-tab frontend render groups, descriptions, and separators.
+Keep the style opt-in and scope it to this provider throughout the command
+tree. Use the frontend's palette, search fields, and group-switch controls.
+Keep ANSI out of insertion values and emitted scripts.
 
 `WrapperTests.test_zsh_completion_types_cover_command_tree` in
 `tests/test_wrapper.py` walks advertised command descendants and each option
@@ -131,7 +135,10 @@ in the normal offline verifier and CI. Run it and the actual Bash/Zsh PTY tests
 when completion grammar or grouping changes; extend representative value checks
 for new enum contexts. Coverage of the wrapper tree stops at forwarded Codex
 arguments by design. Host-shell menu coloring remains a separate integration
-check; semantic tags alone do not prove a particular theme or fzf-tab renderer.
+check. Exercise the opt-in through an actual Dots fzf-tab session. Check
+candidate and description styling, name-only search, switching the active
+group, and acceptance of the literal candidate. Exercise standard completion
+with the style disabled and with the Dots frontend absent.
 
 Keep stock-service output available unchanged through raw mode. Preserve CLI
 boundaries such as Codex-owned `--version`, wrapper-prefixed global flags, and

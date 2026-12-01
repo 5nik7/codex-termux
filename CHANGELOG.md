@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.5 — 2026-12-01
+
+- Add opt-in Dots fzf-tab coloring across the Zsh completion tree, including
+  nested commands, options, and enumerated values. Standard Zsh completion
+  remains the default.
+- Document how to recognize a proxy CONNECT refusal to an external MCP server
+  and add that server's hostname to the wrapper configuration.
+
 ## 0.4.4 — 2026-11-18
 
 - Fix recurring Termux `man codex-termux` index warnings by keeping each
