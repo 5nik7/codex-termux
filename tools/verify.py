@@ -17,6 +17,7 @@ commands = [
     ['bash', '-n', 'completions/codex-termux.bash'],
     ['node', '--test', 'tests/runtime.test.cjs'],
     [sys.executable, '-B', 'tests/test_wrapper.py'],
+    [sys.executable, '-B', 'tests/test_management.py'],
     [sys.executable, '-B', 'tests/test_server.py'],
     [sys.executable, '-B', 'tests/test_runit.py'],
     [sys.executable, '-B', 'tests/test_presentation.py'],

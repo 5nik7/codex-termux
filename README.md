@@ -1,14 +1,40 @@
-# codex-termux 0.4.5
+# codex-termux 0.5.0
 
 Run Codex's Linux npm build in **native Termux**, with Android DNS handled by
 native Node.js through a loopback proxy. No proot is required. Foreground
 launches use a temporary proxy; the opt-in managed app server owns its proxy.
 
-Version 0.4.5 adds opt-in Dots colors to Zsh fzf-tab completion for wrapper
-commands, options, and values. See [shell completion](#shell-completion) to
-enable it and [proxy and process behavior](#proxy-and-process-behavior) to
-allow an external MCP server through the Termux proxy.
-See the [release notes](docs/releases/v0.4.5.md) and [validation](VALIDATION.md).
+Version 0.5.0 includes the [Codex 0.180.0 startup fix](#codex-01800-on-android)
+and [runtime controls](#installed-runtimes). **`manage update` now activates a
+newer stable Codex release without prompting, including in scripts.** Use
+`manage update --check --json` for a report. See the [update guide](#updating-the-codex-npm-runtime),
+[release notes](docs/releases/v0.5.0.md) and [validation](VALIDATION.md).
+
+## Codex 0.180.0 on Android
+
+If `connect --chatgpt` paints its header and exits with **Bad system call**
+(159), the [new TUI log worker](https://github.com/openai/codex/pull/68619)
+can trigger an Android seccomp denial when opening its `tui` directory with
+`openat2`. The Linux npm binary can pass `--version` and still hit this crash.
+
+For recognized interactive 0.180.0 clients, the wrapper prepends
+`-c 'log_dir="/dev/null"'`. This stops the optional logger before the failing
+call, without changing your files or the app-server command. It applies to
+ordinary interactive startup, `connect`, `chatgpt`, `run`, `resume`, `fork`
+and `agents`. The wrapper uses the managed ID, local npm metadata or an
+existing version probe. It leaves unrecognized options and commands alone.
+Use `run -- "initial prompt"` or `connect --chatgpt -- -- "initial prompt"`
+to distinguish prompt text from a command. The first `--` after `connect`
+belongs to the wrapper. An unprobed PATH executable or custom override has
+no verified version, so the wrapper leaves it alone.
+
+Codex can warn that the command-line setting is deprecated. Affected sessions
+lose client text diagnostics, automatic log-based authentication hints and,
+when running embedded, the diagnostic log database. Remote server logs and
+conversation history stay separate. An explicit command-line `log_dir` wins
+and can bring the crash back. If needed, use `manage list` followed by
+`manage switch 0.179.0` or `manage rollback`. This workaround addresses the
+observed startup failure only.
 
 ## Connect to an existing termux-services server
 
@@ -100,8 +126,7 @@ needs Node but does not launch Codex, require a selected runtime, print tokens,
 or test account health. Lifecycle, status, autostart, logs, and help need no
 Node/npm/Codex. Failed checks never switch backends or start another proxy.
 
-Ordinary `chatgpt` and `run` commands are unchanged. Android remote pairing is
-outside this change. To try the candidate before installation, replace
+To try the candidate before installation, replace
 `codex-termux` in these examples with `bash bin/codex-termux` from this checkout.
 
 Root and server help share semantic colors, aligned command/option rows, and
@@ -120,6 +145,14 @@ output. `pretty` forces layout, independently of color. `raw` bypasses added
 formatting and wrapper colors/banners, even with `--wrapper-color always`.
 `NO_COLOR` removes automatic colors while keeping readable layout. stdout and
 stderr detect their terminals independently.
+
+After 500 ms of wrapper-owned work, two transient terminal rows show overall
+progress and the current activity. Counts reflect completed phases. Unknown
+durations use animation until the step finishes. Results remain in scrollback.
+Set `progress=both` (default), `spinner`, `bar` or `none` in wrapper config,
+or use `CODEX_TERMUX_PROGRESS=none` for a single invocation. Standalone package
+tools read the environment setting. Prompts, native streams, raw output,
+redirected reports, JSON, dry runs and background checks stay free of animation.
 
 ```bash
 codex-termux --wrapper-output pretty --wrapper-color never manage check
@@ -189,7 +222,7 @@ The first optional leading `--` belongs to the wrapper; a subsequent `--` is
 forwarded to Codex and ends option scanning. For example, `connect --backend managed -- -- --remote`
 forwards `--remote` as literal prompt text. Positional `-C...`/`--cd` text after
 that delimiter does not suppress the default working directory. Use `run connect`
-if a future Codex command has the same name. Completion stays static and stops
+if a future Codex command has the same name. Connect completion stays static and stops
 interpreting Codex arguments after the connection command's initial choices.
 
 ### Authentication and instance selection
@@ -340,7 +373,7 @@ installation works before the first release. Afterward:
 codex-termux manage self-update --check   # wrapper version comparison only
 codex-termux manage self-update          # confirm and update every package file
 codex-termux manage self-update --dry-run
-codex-termux manage self-update --version 0.4.5
+codex-termux manage self-update --version 0.5.0
 codex-termux manage self-update --repair  # reinstall this version; repair links and manual index
 ```
 
@@ -483,11 +516,22 @@ codex-termux manage update --version 0.153.4
 codex-termux manage rollback
 ```
 
-`--check` reads registry metadata and updates only the wrapper's small private
-cache. It never installs. `update` resolves an exact version and asks before
-installation; `--yes` explicitly authorizes installation in scripts. An explicit
-`--version` accepts stable numeric versions only. Review the version shown in
-the prompt before authorizing a switch.
+**A direct `manage update` now installs a newer stable version without asking,
+including in scripts.** An equal or older release leaves your selection alone.
+If the current version cannot be verified, use `setup` to prepare a runtime.
+
+| Invocation | When a newer version exists |
+| --- | --- |
+| `manage update --check` in a terminal | Offers to install with `[Y/n]`. Enter accepts. Invalid input, EOF or No leaves the selection alone. |
+| `manage update --check --json` or a redirected check | Reports only, even with piped input. The private metadata cache can refresh. |
+| `manage update` or `manage update --yes` | Activates the release without a prompt. |
+| `manage update --version X.Y.Z` | Selects an exact stable release, including an older version. Asks unless given `--yes`. |
+
+Use `--check --json` in scripts that only inspect availability. Do not combine
+`--check` with `--yes` or `--version`. After a rollback, an update tries the
+previous managed copy first, then other matching IDs in lexical order. It
+validates each candidate before reuse. Only a missing or unusable pair needs
+a fresh npm download.
 
 Use **`manage update`** for the Termux-aware updater. The plain `update` command
 is deliberately passed to Codex, preserving Codex's own command namespace.
@@ -540,6 +584,40 @@ does not trigger the optional automatic check.
 codex-termux --wrapper-no-update chatgpt  # no background check or update prompt
 ```
 
+### Installed runtimes
+
+```bash
+codex-termux manage list
+codex-termux manage list --json
+codex-termux manage switch                 # open fzf
+codex-termux manage switch 0.179.0
+codex-termux manage switch system          # original global npm pair
+codex-termux manage delete                 # choose a removable copy
+codex-termux manage remove 0.179.0         # same as delete or rm
+```
+
+Use a unique version (`X.Y.Z` or `vX.Y.Z`) or copy the full
+`vX.Y.Z-<16 hexadecimal digits>` ID from the list. A version shared by
+multiple copies requires an exact ID. The list marks the current and previous
+selections, system npm, running copies and protected entries. JSON includes
+`schema_version`, `current`, `previous` (null if absent) and `runtimes`.
+The inventory describes the stored selection even when an executable override
+takes precedence. Remove the override before changing managed runtimes.
+
+Without an argument, `switch`, `delete`, `remove` and `rm` open an optional
+single-select fzf menu. Escape cancels. With a space after the command, Tab
+in Bash or Zsh inserts the exact ID. Press Enter to execute it. Without fzf,
+use the list and an explicit ID. Switching validates the runtime and makes
+the old selection available to `rollback`. No service is restarted.
+
+Deletion requires an interactive confirmation with a default of No. Removing
+the previous copy requires a second confirmation to clear rollback. Current,
+system, invalid and in-use copies are protected. The wrapper checks managed
+server records and executable identities visible through `/proc` again under
+the update lock. It refuses deletion when it cannot establish safe ownership
+or usage. Bare `codex-termux delete` still goes to Codex and can delete a saved
+conversation. Always include **manage** for runtimes.
+
 ### Storage and rollback
 
 Managed runtimes live at
@@ -555,10 +633,10 @@ that launcher still exists. A PATH-only/TUR original has no captured npm launche
 rollback to that entry is refused without changing the selection. The preserved
 0.1.0 wrapper remains another way to launch the original installation.
 
-Do not delete runtime directories while sessions may be using them. Retain the
-selected and previous runtimes. Older unreferenced versions can be reviewed and
-removed after all Codex sessions using them have ended; automated garbage
-collection is deliberately deferred.
+Use `manage delete` instead of removing directories by hand. A forced stop
+during deletion can leave a detached copy under `.delete-*/<runtime-ID>` in
+the private data directory. Preserve that directory, the selection record and
+the lock for review before attempting recovery.
 
 A crash/forced kill may leave `update.lock`, `check.lock`, or an `.install-*`
 directory in the private data/cache location. A normal failure cleans its own
@@ -568,6 +646,9 @@ lock. A normal wrapper exit cleans its background check lock. Never remove a
 lock to force concurrent updates.
 
 ## Expired authentication notices
+
+The [0.180.0 workaround](#codex-01800-on-android) disables new client log
+evidence. The logging instructions below apply to unaffected clients.
 
 When an eligible interactive `run` or `chatgpt` session logs an MCP HTTP `401`
 with the exact `token_expired` error code, the wrapper prints a recovery hint
@@ -691,6 +772,12 @@ or read credentials. Completion covers wrapper commands and options; it does not
 guess the evolving Codex argument grammar after `run` or `chatgpt`. Both shells
 include `manage self-update`/`uninstall` and their package options.
 
+For runtime operands only, completion reads local directory names and selection
+markers. It can offer a copy whose usage changes before execution. The command
+rechecks eligibility. Existing fzf-tab sessions keep their own menu, search
+and color settings. Stock Bash and Zsh use fzf when available and ordinary
+completion otherwise.
+
 For Zsh, after your existing `compinit`, try it in the current shell:
 
 ```zsh
@@ -760,7 +847,7 @@ output only; machine output and forwarded Codex output are never decorated.
 ```bash
 codex-termux --wrapper-color always --wrapper-banner always --help
 codex-termux --wrapper-color never --wrapper-banner never --help
-codex-termux --wrapper-version    # wrapper 0.4.5, no Node process
+codex-termux --wrapper-version    # wrapper 0.5.0, no Node process
 codex-termux --version            # original Codex --version behavior
 codex-termux --wrapper-info --json
 codex-termux --wrapper-dry-run chatgpt --sandbox danger-full-access
@@ -793,6 +880,7 @@ Wrapper options belong **before** the wrapper command; all arguments after
 | `CODEX_TERMUX_UPDATE_INTERVAL` | `86400`; range 3600–2592000 seconds |
 | `CODEX_TERMUX_COLOR` | `auto`; also `always` or `never` |
 | `CODEX_TERMUX_OUTPUT` | `auto`; also `pretty` or `raw`; config key `output` |
+| `CODEX_TERMUX_PROGRESS` | `both`, `spinner`, `bar` or `none` (config key `progress`) |
 | `CODEX_TERMUX_BANNER` | `auto`; also `always` or `never` |
 | `CODEX_TERMUX_PROXY_CONNECT_TIMEOUT` | `10000`; range 1000–120000 ms |
 | `CODEX_TERMUX_PROXY_ALLOW` | Extra allowed hostname trees, comma separated |

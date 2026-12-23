@@ -91,6 +91,19 @@ focused behavior tests; avoid scattering literal
 escape sequences into individual command implementations. New presentation
 must not add startup discovery, network requests, or runtime dependencies.
 
+For finite wrapper waits use the shared delayed progress renderer. Show
+completed phases when measurable and animation for unknown durations. Stop
+before interactive input, error reports or handing off to a native stream.
+Check 40, 80 and 120 columns, resizing and interrupt cleanup. Do not animate
+redirected, raw, JSON, dry-run, completion or background output.
+
+Only direct, unpinned `manage update` authorizes a newer stable release by
+default, including in scripts. Offer [Y/n] after a fresh interactive
+`manage update --check` only when newer. JSON or any redirected stream
+makes that check report-only. Keep cached prompts, setup, rollback, pinned
+versions and wrapper package confirmation separate. Runtime deletion requires
+interactive confirmation and a second approval for the previous selection.
+
 ## Change matrix
 
 Review every row for each relevant change. Update affected surfaces in the same
@@ -109,9 +122,11 @@ change; record a reason when an apparently related surface stays unchanged.
 | Generated artifacts | Wrapper, install/uninstall, manual and package checksums after all payload edits |
 | Repo skill/source archives | Portable guidance, working links, inclusion of new source files and preserved history |
 
-The man page is generated from its template. Completion remains static and
-local: never execute Codex, service discovery, network access, or configuration
-while completing. Respect explicit backend selection. Without an explicit
+The man page is generated from its template. Completion uses static grammar
+except for local runtime IDs and selection markers on switch and deletion.
+Tab inserts a literal ID and never authorizes execution. Recheck all input
+at execution time. Never run Node, Codex, network or service checks or read
+wrapper configuration while completing. Respect explicit backend selection. Without an explicit
 backend, offer the applicable union because configuration is unknown; describe
 backend-only choices in Zsh. Treat short/long aliases as the same single-use
 option. Stop parsing at forwarded commands or wrapper/Codex delimiter boundaries.

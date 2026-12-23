@@ -1,5 +1,57 @@
 #compdef codex-termux
-# Static completion: no Codex, proxy, registry, sidecar, or config execution.
+# Static grammar except for local runtime operands. Never start Codex, Node,
+# a service or a registry check. The command revalidates every choice.
+_codex_termux_runtimes() {
+  local action=$1 data=${CODEX_TERMUX_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/codex-termux}
+  local schema current=system previous=- extra dir id description picked entry
+  local number='(0|[1-9][0-9]{0,7})' pattern
+  pattern="^v$number\\.$number\\.$number-[a-f0-9]{16}$"
+  local -a ids
+  [[ -z ${CODEX_TERMUX_CODEX_BIN:-} && $data == /* && $data != / &&
+     $data != *[[:cntrl:]]* && ! -L $data && ! -L $data/runtimes ]] || return 1
+  if [[ -e $data/selection || -L $data/selection ]]; then
+    [[ ! -L $data/selection && -f $data/selection && -O $data/selection && -r $data/selection ]] || return 1
+    { IFS= read -r schema && IFS= read -r current && IFS= read -r previous &&
+      ! IFS= read -r extra && [[ -z $extra && $schema == 1 &&
+        ( $current == system || $current =~ $pattern ) &&
+        ( $previous == - || $previous == system || $previous =~ $pattern ) ]]; } < "$data/selection" || return 1
+  fi
+  # ZLE temporarily replaces PREFIX with the word before the cursor.
+  local install=${TERMUX__PREFIX:-}
+  [[ -n $install || -n ${WIDGET:-} ]] || install=${PREFIX:-}
+  if [[ -z $install && $HOME == /data/data/*/files/home ]]; then install=${HOME:h}/usr; fi
+  if [[ $action == switch && $install == /* && -f $install/lib/node_modules/@openai/codex/bin/codex.js ]]; then
+    ids+=(system)
+  fi
+  if [[ -d $data/runtimes && -O $data/runtimes ]]; then
+    for dir in "$data"/runtimes/v*(N/); do
+      id=${dir:t}
+      [[ $id =~ $pattern && -O $dir && ! -L $dir/identity.json &&
+         -f $dir/identity.json && -O $dir/identity.json ]] || continue
+      [[ $action == switch || $id != "$current" ]] && ids+=("$id")
+    done
+  fi
+  for id in "${ids[@]}"; do
+    description='Installed runtime'
+    [[ $id != system ]] || description='System npm'
+    [[ $id != "$current" ]] || description+=' (current)'
+    [[ $id != "$previous" ]] || description+=' (previous)'
+    choices+=("$id:$description")
+  done
+  # Let fzf-tab handle its own menu and styling. It would auto-insert a
+  # singleton, so use the stock Zsh picker for that case too.
+  if [[ -z $cur && -o interactive && -n ${WIDGET:-} && -t 2 && ${TERM:-dumb} != dumb ]] &&
+     (( ${#choices} && (! ${IN_FZF_TAB:-0} || ${#choices} == 1) && ${+commands[fzf]} )); then
+    picked=$(print -rl -- "${choices[@]}" | FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE='' command fzf \
+      --no-multi --layout=reverse --delimiter=: --nth=1 --prompt="$action runtime> ") || return 1
+    for entry in "${choices[@]}"; do
+      if [[ $entry == "$picked" ]]; then choices=("$entry"); return 0; fi
+    done
+    return 1
+  fi
+  return 0
+}
+
 _codex_termux() {
   emulate -L zsh
   setopt localoptions noshwordsplit extendedglob
@@ -44,7 +96,7 @@ _codex_termux() {
           'login:ChatGPT device login' 'login-api:Use OPENAI_API_KEY'
           'status:Show authentication status' 'logout:Remove stored login'
           'doctor:Run Codex doctor' 'test:Check DNS and HTTPS transport'
-          'setup:Prepare native Termux' 'manage:Check, update, or roll back'
+          'setup:Prepare native Termux' 'manage:Manage runtimes, services and wrapper installation'
           'completion:Emit shell completion' 'help:Show wrapper help'
           '--help:Show wrapper help' '--version:Show Codex version'
           '--wrapper-version:Show wrapper version' '--wrapper-info:Inspect local runtime'
@@ -55,7 +107,12 @@ _codex_termux() {
           '--wrapper-debug:Show fixed diagnostic events')
       elif [[ $action == manage ]]; then
         if ((i == CURRENT)); then
-          label='maintenance'; choices=('server:Control the configured server backend' 'check:Inspect local prerequisites' 'auth-check:Inspect saved MCP token-expiry errors' 'update:Check or install Codex npm runtime' 'rollback:Switch to the previous npm runtime' 'self-update:Update wrapper, completion and manual' 'uninstall:Remove wrapper package files' 'config:Show settings or example' 'help:Show help')
+          label='maintenance'; choices=(
+            'server:Control the configured server backend' 'check:Inspect local prerequisites' 'auth-check:Inspect saved MCP token-expiry errors'
+            'list:List installed Codex runtimes' 'switch:Activate an installed runtime' 'delete:Confirm removal of an installed runtime'
+            'remove:Alias for delete' 'rm:Alias for delete' 'update:Install a newer stable Codex runtime'
+            'rollback:Switch to the previous npm runtime' 'self-update:Update wrapper, completion and manual'
+            'uninstall:Remove wrapper package files' 'config:Show settings or example' 'help:Show help')
         else
           sub=${words[i]}; label='maintenance option'
           case $sub in
@@ -113,10 +170,38 @@ _codex_termux() {
                   choices=("${filtered[@]}")
                 fi
               fi ;;
-            check) choices=('--json:Machine-readable local report') ;;
-            auth-check) choices=('--json:Machine-readable saved-log evidence') ;;
-            update) [[ $prev != --version ]] || return 1; choices=('--check:Check only' '--json:JSON for --check' '--yes:Authorize installation' '--version:Select exact stable version') ;;
-            rollback) choices=('--yes:Authorize rollback') ;;
+            check|auth-check|list|rollback)
+              ((i+1 == CURRENT)) || return 1
+              case $sub in
+                check) choices=('--json:Machine-readable local report') ;;
+                auth-check) choices=('--json:Machine-readable saved-log evidence') ;;
+                list) choices=('--json:Machine-readable runtime inventory') ;;
+                rollback) choices=('--yes:Authorize rollback') ;;
+              esac ;;
+            switch|delete|remove|rm)
+              ((i+1 == CURRENT)) || return 1
+              label='installed runtime'; role=values
+              _codex_termux_runtimes "$sub" || return 1 ;;
+            update)
+              for ((j=i+1; j<CURRENT; j++)); do
+                word=${words[j]}
+                case $word in
+                  --check|--json|--yes) ;;
+                  --version) ((++j < CURRENT)) || return 1 ;;
+                  *) return 1 ;;
+                esac
+                [[ -z ${used[$word]+yes} ]] || return 1
+                used[$word]=1
+              done
+              if [[ -n ${used[--check]+yes}${used[--json]+yes} ]]; then
+                [[ -z ${used[--yes]+yes}${used[--version]+yes} ]] || return 1
+                [[ -n ${used[--check]+yes} ]] || choices+=('--check:Check for updates')
+                [[ -n ${used[--json]+yes} ]] || choices+=('--json:Report only without prompting')
+              else
+                [[ -n ${used[--yes]+yes}${used[--version]+yes} ]] || choices+=('--check:Offer a newer release interactively (default yes)')
+                [[ -n ${used[--yes]+yes} ]] || choices+=('--yes:Authorize installation')
+                [[ -n ${used[--version]+yes} ]] || choices+=('--version:Select exact stable version')
+              fi ;;
             self-update|uninstall)
               case $prev in
                 --prefix|--source) _files -/; return ;;
@@ -164,7 +249,7 @@ _codex_termux() {
       fi ;;
   esac
   (( ${#choices} )) || return 1
-  # These are our own static grammar literals. Split mixed command/option
+  # These are static literals or validated IDs. Split mixed command/option
   # menus and preserve parser-declared values; shell styles own their colors.
   # Distinct descriptions also keep fzf-tab group identities unambiguous.
   for choice in "${choices[@]}"; do
@@ -178,6 +263,10 @@ _codex_termux() {
     (( ${(P)#array} )) || continue
     _describe -t "$type" "$label $type" "$array" -X "${description_format//\%d/$label $type}" && result=0
   done
+  # IDs share a leading "v" (often an entire version). Show the runtime
+  # menu on the first Tab instead of inserting only that common prefix.
+  if [[ $sub == (switch|delete|remove|rm) && -z $cur ]] &&
+     (( ${IN_FZF_TAB:-0} && ${+compstate} )); then compstate[list]=force; fi
   return $result
 }
 # Works both as an autoloaded _codex-termux file and when sourced after compinit.

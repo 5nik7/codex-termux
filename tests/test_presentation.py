@@ -19,6 +19,116 @@ import test_runit as runit
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 
 
+class ProgressTests(unittest.TestCase):
+    setUp = base.WrapperTests.setUp
+    tearDown = base.WrapperTests.tearDown
+
+    def display(self, script, *, env=None, widths=(80,), interrupt=None):
+        pid, master = pty.fork()
+        if pid == 0:
+            os.chdir(self.root)
+            termios.tcsetwinsize(1, (24, widths[0]))
+            start = '''set -Eeuo pipefail
+source "$UI_SOURCE"
+trap 'ui_progress_stop' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+'''
+            os.execve(base.BASH, [base.BASH, '-c', start + script], {
+                **self.env, 'UI_SOURCE': str(base.ROOT / 'src/ui.sh'), **(env or {})})
+        out = bytearray()
+        started = time.monotonic()
+        resized = 0
+        try:
+            while time.monotonic() - started < 8:
+                if not select.select([master], [], [], .1)[0]:
+                    continue
+                try: chunk = os.read(master, 65536)
+                except OSError: break
+                if not chunk: break
+                out.extend(chunk)
+                if b'\x1b8' not in chunk:
+                    continue
+                self.assertGreaterEqual(time.monotonic() - started, .45)
+                if interrupt == signal.SIGINT:
+                    os.write(master, b'\x03')
+                elif interrupt:
+                    os.kill(pid, interrupt)
+                interrupt = None
+                if resized + 1 < len(widths):
+                    plain = ANSI.sub('', out.decode(errors='replace'))
+                    if any(len(row) == widths[resized] - 1 for row in re.findall(
+                            r'\x1b\[1A(.*?)\x1b\[1B', plain)):
+                        resized += 1
+                        termios.tcsetwinsize(master, (24, widths[resized]))
+            else: self.fail(f'progress fixture hung: {out[-500:]!r}')
+            _, status = os.waitpid(pid, 0)
+            pid = None
+            return os.waitstatus_to_exitcode(status), out.decode()
+        finally:
+            if pid:
+                try: os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                os.waitpid(pid, 0)
+            os.close(master)
+
+    def test_progress_resizes_counts_completed_steps_and_clears_before_results(self):
+        code, out = self.display(r'''
+printf 'Existing result\n'
+ui_progress_start 1 4 'Starting'
+printf '2\t4\tInstalling Codex\n' >&"$ui_progress_fd"
+sleep 2
+ui_progress_stop
+printf 'Finished\n'
+''', widths=(40, 120, 80))
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.startswith('Existing result\r\n'), out)
+        self.assertTrue(out.endswith('\x1b[J\x1b8Finished\r\n'), out)
+        self.assertIn('\x1b[1;36m', out)
+        plain = ANSI.sub('', out)
+        frames = re.findall(r'\x1b\[1A(.*?)\x1b\[1B\r(.*?)\x1b8', plain)
+        self.assertEqual({len(top) for top, _ in frames}, {39, 79, 119}, out)
+        self.assertGreater(len({bottom[2] for _, bottom in frames}), 1)
+        for top, bottom in frames:
+            self.assertTrue(top.endswith(' 25%'), top)
+            self.assertIn('2/4  Installing Codex', bottom)
+            self.assertLessEqual(len(bottom), len(top))
+
+    def test_progress_plain_ascii_spinner_and_bar(self):
+        for mode in ['both', 'spinner', 'bar']:
+            code, out = self.display('ui_progress_start 2 3 "Checking"; sleep .8',
+                env={'LC_ALL': 'C', 'NO_COLOR': '', 'CODEX_TERMUX_PROGRESS': mode})
+            self.assertEqual(code, 0, out)
+            self.assertTrue(out.isascii(), out)
+            self.assertIsNone(ANSI.search(out))
+            self.assertEqual('33%' in out, mode != 'spinner')
+            self.assertEqual('#' in out, mode != 'spinner')
+            self.assertEqual(bool(re.search(r'[|/\\-]  2/3', out)), mode != 'bar')
+            self.assertIn('Checking', out)
+
+    def test_progress_fast_quiet_and_redirected_paths(self):
+        code, out = self.display('ui_progress_start 1 1 "Checking"; ui_progress_stop')
+        self.assertEqual((code, out), (0, ''))
+        check = 'ui_progress_start 1 1 "Checking"; [[ -z $ui_progress_fd ]]'
+        for env in [{'CODEX_TERMUX_PROGRESS': 'none'}, {'TERM': 'dumb'}, {'CODEX_TERMUX_OUTPUT': 'raw'}]:
+            self.assertEqual(self.display(check, env=env), (0, ''))
+        for fd in [1, 2]:
+            self.assertEqual(self.display(f'exec {fd}>/dev/null; ' + check), (0, ''))
+
+    def test_progress_signal_cleanup_and_exit_status(self):
+        for sig, expected in [(signal.SIGINT, 130), (signal.SIGTERM, 143)]:
+            code, out = self.display(r'''
+ui_progress_start 1 1 "Checking"
+printf 'worker=%s\n' "$ui_progress_pid"
+IFS= read -rs line
+''', interrupt=sig)
+            self.assertEqual(code, expected, out)
+            self.assertIn('Checking', out)
+            self.assertTrue(out.endswith('\x1b[J\x1b8'), out)
+            worker = int(re.search('worker=([0-9]+)', out).group(1))
+            with self.assertRaises(ProcessLookupError): os.kill(worker, 0)
+
+
 class PresentationTests(unittest.TestCase):
     tearDown = base.WrapperTests.tearDown
     run_wrapper = base.WrapperTests.run_wrapper
@@ -42,6 +152,40 @@ exit "${SV_EXIT:-0}"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return path
+
+    def test_progress_bridge_config_precedence_and_json(self):
+        # Supply phase events on the same inherited descriptor as the Node
+        # runtime, then run the real helper on our missing diagnostic log.
+        node = self.prefix / 'bin/node'
+        node.write_text('#!' + base.BASH + r'''
+if [[ -n $CODEX_TERMUX_UI_PROGRESS_FD ]]; then
+  printf '2\t3\tReading fixture\n' >&"$CODEX_TERMUX_UI_PROGRESS_FD"
+  sleep .8
+  if [[ -n ${FAIL_REPORT:-} ]]; then echo 'diagnostic fixture' >&2; exit 17; fi
+fi
+exec "$REAL_NODE" "$@"
+''')
+        node.chmod(0o755)
+        config = self.root / 'config'
+        config.write_text('progress=none\n')
+        env = {**self.env, 'CODEX_TERMUX_CONFIG': str(config), 'REAL_NODE': base.NODE}
+        args = ['manage', 'auth-check']
+        code, plain = self.run_tty(args, env)
+        self.assertEqual(code, 3, plain)
+        self.assertNotIn('\x1b[9999B', plain)
+        env['CODEX_TERMUX_PROGRESS'] = 'both'
+        code, animated = self.run_tty(args, env)
+        self.assertEqual(code, 3, animated)
+        self.assertIn('Reading fixture', animated)
+        self.assertTrue(animated.endswith('\x1b[J\x1b8' + plain), animated)
+        code, error = self.run_tty(args, {**env, 'FAIL_REPORT':'1'})
+        self.assertEqual(code, 17, error)
+        self.assertTrue(error.endswith('\x1b[J\x1b8diagnostic fixture\r\n'), error)
+        self.assertFalse(list(self.temp.glob('codex-termux-report.*')))
+        code, raw = self.run_tty([*args, '--json'], env)
+        self.assertEqual(code, 3, raw)
+        self.assertNotIn('\x1b', raw)
+        self.assertEqual(json.loads(raw)['status'], 'unavailable')
 
     def test_modes_precedence_and_narrow_reports(self):
         config = self.root / 'config'; config.write_text('output=raw\ncolor=always\n')

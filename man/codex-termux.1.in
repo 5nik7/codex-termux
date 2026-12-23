@@ -1,4 +1,4 @@
-.TH CODEX-TERMUX 1 "2026-12-01" "codex-termux @@VERSION@@" "User Commands"
+.TH CODEX-TERMUX 1 "2026-12-23" "codex-termux @@VERSION@@" "User Commands"
 .SH NAME
 codex-termux \- run and maintain Codex in native Android Termux
 .SH SYNOPSIS
@@ -20,6 +20,23 @@ proxy service is required. TLS verification remains enabled.
 Wrapper options precede the command. Unknown commands and options are passed
 to Codex. Arguments after run or chatgpt are passed through without shell
 evaluation. The default command is run.
+.SH CODEX 0.180.0 ON ANDROID
+Android can terminate the new TUI log worker on openat2 with SIGSYS
+(Bad system call, exit 159). For recognized interactive 0.180.0 clients
+the wrapper supplies
+.B \-c \(aqlog_dir="/dev/null"\(aq
+for this launch only. This covers default startup, run, chatgpt, connect,
+resume, fork and agents. Use run \-\- before an initial prompt.
+With connect, use two delimiters, as in connect \-\-chatgpt \-\- \-\- "prompt".
+An unprobed custom executable has no known version and gets no override.
+Unknown command syntax, noninteractive commands, app servers and other
+versions pass through as usual. An explicit command-line log_dir wins
+and can reintroduce the crash.
+.PP
+Codex may display a deprecation warning. This disables client diagnostic
+files, automatic log-based authentication hints and the embedded diagnostic
+log database. Remote server logs and conversation history remain separate.
+Use manage list and manage switch or manage rollback for recovery.
 .SH COMMANDS
 .TP
 .B run
@@ -66,10 +83,45 @@ token_expired errors. This is saved evidence, not a live authentication test.
 JSON contains fixed status/server fields and a timestamp, never log text.
 No match does not establish healthy authentication.
 .TP
-.B manage update [\-\-check [\-\-json]] [\-\-yes] [\-\-version X.Y.Z]
-Check or update the Codex npm runtime, with exact matching launcher/native
-packages, staging, smoke tests, and an atomic selection record.
-The global npm installation remains unchanged.
+.B manage list [\-\-json]
+List the system npm runtime and managed copies with exact IDs, versions and
+current, previous, running and protection indicators. JSON includes
+schema_version, current, previous and runtimes. This reads stored selection
+even if a Codex executable override takes precedence.
+.TP
+.B manage switch [VERSION|ID]
+Validate and activate an installed runtime. The former selection becomes the
+rollback target. Use system for the original npm installation. Use X.Y.Z or
+vX.Y.Z for a unique version, or an exact ID from manage list for duplicates.
+Disable executable overrides before changing runtimes.
+.TP
+.B manage delete [VERSION|ID]
+Permanently remove an owned managed runtime after terminal confirmation
+(default No). The aliases manage remove and manage rm behave identically.
+Removing the previous runtime requires a separate confirmation to clear
+rollback. Current, running, system and unsafe entries are protected.
+Deletion rechecks managed server references and visible process executables
+under the update lock. Preserve surviving locks and .delete-* directories
+for recovery after an interruption.
+.IP
+With no operand, switch and all deletion forms open a single-selection fzf
+picker. Escape cancels. Without fzf or a terminal, supply an explicit ID.
+Deletion always requires confirmation. No service is restarted.
+.TP
+.B manage update [\-\-yes] [\-\-version X.Y.Z]
+An unpinned update automatically activates a newer stable Codex npm release,
+including in scripts. Equal or older releases leave the selection unchanged.
+Use setup if the installed version cannot be verified. An explicit version
+can downgrade and requires confirmation or \-\-yes.
+For a newer release, try the previous managed copy first, then other matching
+IDs in lexical order. Validate the launcher and native pair and smoke-test
+before atomic selection. A fresh install uses staging. Global npm is unchanged.
+.TP
+.B manage update \-\-check [\-\-json]
+Check the registry. With all three streams on terminals, offer to install a
+newer stable version with [Y/n]. Enter accepts. No, invalid input and EOF
+leave the selection unchanged. JSON and redirected checks only report.
+Do not combine \-\-check with \-\-yes or \-\-version.
 .TP
 .B manage rollback [\-\-yes]
 Validate and select the previous Codex npm runtime.
@@ -271,7 +323,7 @@ native bytes. Top-level status/doctor remain Codex-owned output.
 .PP
 Bash and Zsh completion respect an explicitly supplied server backend. With no
 explicit backend they offer the applicable union, because completion never
-reads configuration or performs runtime/service discovery. Zsh describes
+reads configuration or queries a service. Zsh describes
 backend-only options. Server/connect completion omits already-used single-use
 options, including short/long aliases, and stops at forwarding boundaries.
 Zsh separates commands, options, and enumerated values using standard completion
@@ -331,6 +383,11 @@ entries. An ordinary failure rolls these back using recorded backups.
 After an interrupted transaction, review pending state and use
 install.sh \-\-recover. Do not remove an operation lock without checking
 that its owner has stopped.
+.SH RUNTIME COMPLETION
+After manage switch, delete, remove or rm and a space, Tab can open fzf
+using local runtime metadata. Selection inserts the exact ID into the
+command. Press Enter to run it. Without fzf, ordinary local completion
+is available. Completion never authorizes a change.
 .SH CONFIGURATION
 Optional configuration is read from
 $XDG_CONFIG_HOME/codex-termux/config, or $HOME/.config/codex-termux/config.
@@ -339,6 +396,7 @@ Precedence is wrapper prefix options, environment, configuration, defaults.
 .PP
 Keys: auto_update=ask|notify|off, update_interval=86400,
 color=auto|always|never, banner=auto|always|never, output=auto|pretty|raw,
+progress=both|spinner|bar|none (default both),
 proxy_connect_timeout=10000, proxy_allow, codex_bin, ca_bundle,
 connect_backend=runit|managed (default runit), and runit_port=4511.
 The interval is seconds; connection timeout is milliseconds.
@@ -405,6 +463,13 @@ auto (default) or off. Disable automatic log-based notices with off.
 .B CODEX_TERMUX_AUTH_LOG
 Override the existing diagnostic-log path. Does not enable Codex logging.
 .TP
+.B CODEX_TERMUX_PROGRESS
+Select both, spinner, bar or none. After 500 ms of wrapper work,
+terminal feedback shows the activity and completed stages. Unknown durations
+use animation. Prompts, raw output, redirected reports, JSON, dry runs,
+background checks and native streams stay clear. Standalone package tools
+honor this setting without reading wrapper configuration.
+.TP
 .B CODEX_TERMUX_UPDATE_INTERVAL
 Successful npm metadata lifetime, from 3600 through 2592000 seconds.
 .TP
@@ -454,7 +519,11 @@ Managed Codex npm runtimes; defaults under $HOME/.local/share.
 codex-termux chatgpt
 codex-termux manage auth-check
 codex-termux manage auth-check --json
+codex-termux manage list
+codex-termux manage switch 0.179.0
+codex-termux manage update --check --json
 codex-termux manage update --check
+codex-termux manage update
 codex-termux manage self-update --check
 codex-termux manage self-update
 codex-termux manage uninstall --dry-run

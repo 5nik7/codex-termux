@@ -6,7 +6,9 @@ const path = require('node:path');
 const os = require('node:os');
 const net = require('node:net');
 const events = require('node:events');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+const visiblePIDs = require('./fixture-processes.cjs');
+const processFixture = require.resolve('./fixture-processes.cjs');
 const rt = require('../src/runtime.cjs');
 
 function fixture(t) {
@@ -89,6 +91,25 @@ function upstream(v = '0.153.4', arch = 'arm64') {
   const m = meta(v, arch);
   return { name: '@openai/codex', version: v, bin: { codex: 'bin/codex.js' }, optionalDependencies: { [m.native]: m.alias } };
 }
+const launcherPath = 'node_modules/@openai/codex/bin/codex.js';
+const binaryPath = 'node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex';
+function packageFixture(root, m, options = {}) {
+  const base = path.join(root, 'node_modules/@openai');
+  const binary = path.join(base, `codex-linux-${m.arch}/vendor/${m.arch === 'arm64' ? 'aarch64' : 'x86_64'}-unknown-linux-musl/bin/codex`);
+  fs.mkdirSync(path.dirname(binary), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(base, 'codex/bin'), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(base, 'codex/package.json'), JSON.stringify(upstream(m.version, m.arch)), { mode: 0o600 });
+  fs.writeFileSync(path.join(root, launcherPath), `console.log('codex-cli ${m.version}');`, { mode: 0o700 });
+  fs.writeFileSync(binary, '// native fixture', { mode: 0o700 });
+  fs.writeFileSync(path.join(base, `codex-linux-${m.arch}/package.json`), JSON.stringify({
+    name: '@openai/codex', version: options.badNative ? '0.0.0' : `${m.version}-linux-${m.arch}`
+  }), { mode: 0o600 });
+  return path.join(root, launcherPath);
+}
+async function addRuntime(data, version) {
+  await rt.install(data, meta(version), {}, fakeInstall(meta(version)));
+  return rt.selection(data).current;
+}
 function fakeInstall(m, options = {}) {
   let probes = 0;
   const calls = [];
@@ -96,13 +117,7 @@ function fakeInstall(m, options = {}) {
     calls.push({ command, args, opts });
     if (args[0] === 'install') {
       if (options.npmFail) return { status: 1, stdout: '', stderr: 'private token must not be printed' };
-      const root = args[args.indexOf('--prefix') + 1];
-      const base = path.join(root, 'node_modules/@openai');
-      fs.mkdirSync(path.join(base, 'codex/bin'), { recursive: true });
-      fs.mkdirSync(path.join(base, `codex-linux-${m.arch}`), { recursive: true });
-      fs.writeFileSync(path.join(base, 'codex/package.json'), JSON.stringify(upstream(m.version, m.arch)));
-      fs.writeFileSync(path.join(base, 'codex/bin/codex.js'), '// fixture');
-      fs.writeFileSync(path.join(base, `codex-linux-${m.arch}/package.json`), JSON.stringify({ name: '@openai/codex', version: options.badNative ? '0.0.0' : `${m.version}-linux-${m.arch}` }));
+      packageFixture(args[args.indexOf('--prefix') + 1], m, options);
       return { status: 0, stdout: '' };
     }
     probes++;
@@ -167,14 +182,231 @@ test('update lock refuses concurrency without changing lock or selection', async
 });
 test('rollback validates the prior selection; a failed probe changes nothing', async t => {
   const data = path.join(fixture(t), 'data');
+  const launcher = packageFixture(path.join(fixture(t), 'system'), meta());
   await rt.install(data, meta(), {}, fakeInstall(meta()));
   const before = fs.readFileSync(path.join(data, 'selection'));
-  await assert.rejects(rt.rollback(data, '/system/launcher', {}, fakeInstall(meta(), { failProbe: 1 })));
+  await assert.rejects(rt.rollback(data, launcher, { arch: 'arm64' }, fakeInstall(meta(), { failProbe: 1 })));
   assert.deepEqual(fs.readFileSync(path.join(data, 'selection')), before);
-  await rt.rollback(data, '/system/launcher', {}, fakeInstall(meta()));
+  await rt.rollback(data, launcher, { arch: 'arm64' }, fakeInstall(meta()));
   const current = rt.selection(data);
   assert.equal(current.current, 'system');
   assert.match(current.previous, /^v0.153.4-/);
+});
+test('inventory is read-only, distinguishes duplicates including system, and keeps machine output literal', async t => {
+  const root = fixture(t), data = path.join(root, 'data');
+  const system = packageFixture(path.join(root, 'system'), meta('0.180.0'));
+  assert.equal(rt.inventory(data, 'arm64', system).runtimes[0].id, 'system');
+  assert.ok(!fs.existsSync(data));
+  const other = await addRuntime(data, '0.180.0');
+  const previous = await addRuntime(data, '0.180.0');
+  const current = await addRuntime(data, '0.179.0');
+  const list = rt.inventory(data, 'arm64', system);
+  assert.equal(list.current, current);
+  assert.equal(list.previous, previous);
+  assert.equal(list.runtimes.length, 4);
+  assert.ok(list.runtimes.every(item => item.valid));
+  assert.deepEqual(rt.candidates(list, 'delete').map(item => item.id), [other, previous].sort());
+  assert.deepEqual(rt.candidates(list, 'switch').map(item => item.id), [other, previous].sort().concat('system'));
+  for (const operation of ['switch', 'delete']) {
+    assert.throws(() => rt.candidates(list, operation, '0.180.0'), error =>
+      [other, previous, 'system'].every(id => error.message.includes(id)));
+    assert.throws(() => rt.candidates(list, operation, '../evil'));
+    assert.throws(() => rt.candidates(list, operation, '1.0.0'), /not installed/);
+    assert.equal(rt.candidates(list, operation, previous)[0].id, previous);
+  }
+  assert.equal(rt.candidates(list, 'switch', 'v0.179.0')[0].id, current);
+  assert.throws(() => rt.candidates(list, 'delete', current), /cannot delete/);
+  assert.throws(() => rt.candidates(list, 'delete', 'system'), /cannot delete/);
+  const cli = (...args) => spawnSync(process.execPath,
+    ['--require', processFixture, require.resolve('../src/runtime.cjs'), 'inventory', data, 'arm64', system, ...args],
+    { env: { HOME: root, CODEX_TERMUX_UI_OUTPUT: 'pretty', CODEX_TERMUX_UI_COLOR: 'always' }, encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(cli('json').stdout), list);
+  const fields = cli('delete', previous).stdout.trimEnd().split('\t');
+  assert.equal(fields.length, 4);
+  assert.match(fields[1], /previous/);
+  assert.ok(!fields[1].includes('\x1b'));
+  assert.deepEqual([fields[0], fields[2], fields[3]], [previous, current, previous]);
+});
+test('switch and rollback validate exact pairs, probe versions, preserve old targets and reject stale choices', async t => {
+  const data = fixture(t), system = packageFixture(path.join(data, 'system'), meta('0.178.0'));
+  const first = await addRuntime(data, '0.180.0'), second = await addRuntime(data, '0.179.0');
+  const old = rt.selection(data);
+  await assert.rejects(rt.switchRuntime(data, 'arm64', system, first, old, {}, fakeInstall(meta('0.111.0'))), /version smoke/);
+  await assert.rejects(rt.switchRuntime(data, 'x64', system, first, old), /identity/);
+  await assert.rejects(rt.switchRuntime(data, 'arm64', null, 'system', old), /unavailable/);
+  assert.deepEqual(rt.selection(data), old);
+  await rt.switchRuntime(data, 'arm64', system, first, old);
+  assert.deepEqual(rt.selection(data), { current: first, previous: second });
+  await assert.rejects(rt.switchRuntime(data, 'arm64', system, 'system', old), /selection changed/);
+  await rt.switchRuntime(data, 'arm64', system, first, rt.selection(data));
+  assert.deepEqual(rt.selection(data), { current: first, previous: second });
+  await rt.switchRuntime(data, 'arm64', system, 'system', rt.selection(data));
+  assert.deepEqual(rt.selection(data), { current: 'system', previous: first });
+  await rt.rollback(data, system, { arch: 'arm64' });
+  assert.deepEqual(rt.selection(data), { current: first, previous: 'system' });
+});
+test('latest update reuses previous then matching IDs, skipping unhealthy copies before staging a new pair', async t => {
+  const data = fixture(t), release = meta('0.180.0');
+  const ids = [await addRuntime(data, release.version), await addRuntime(data, release.version)].sort();
+  const previous = await addRuntime(data, release.version);
+  const current = await addRuntime(data, '0.179.0');
+  const options = { expectedCurrent: current, npm: '' };
+  const first = fakeInstall(release);
+  assert.ok((await rt.install(data, release, options, first)).reused);
+  assert.deepEqual(rt.selection(data), { current: previous, previous: current });
+  assert.equal(first.calls.length, 1);
+  await assert.rejects(rt.install(data, release, options, first), /selection changed/);
+  await assert.rejects(rt.install(data, meta('0.174.0'), { expectedCurrent: previous }, first), /newer/);
+  await rt.rollback(data, '', { arch: 'arm64' });
+  const fallback = fakeInstall(release, { failProbe: 1 });
+  await rt.install(data, release, options, fallback);
+  assert.deepEqual(rt.selection(data), { current: ids[0], previous: current });
+  assert.equal(fallback.calls.length, 2);
+  await rt.rollback(data, '', { arch: 'arm64' });
+  for (const id of [...ids, previous]) fs.unlinkSync(path.join(data, 'runtimes', id, 'identity.json'));
+  const old = rt.selection(data);
+  await assert.rejects(rt.install(data, release, options), /npm is required/);
+  assert.deepEqual(rt.selection(data), old);
+  const fresh = fakeInstall(release);
+  await rt.install(data, release, { expectedCurrent: current }, fresh);
+  assert.equal(fresh.calls[0].args[0], 'install');
+  assert.equal(rt.selection(data).previous, current);
+  assert.equal(fs.readdirSync(path.join(data, 'runtimes')).length, 5);
+});
+test('deletion rejects active, system, stale, locked, tampered and unsafe runtime entries', async t => {
+  const data = fixture(t), id = await addRuntime(data, '0.180.0');
+  const current = await addRuntime(data, '0.179.0'), expected = rt.selection(data);
+  const root = path.join(data, 'runtimes', id);
+  await assert.rejects(rt.deleteRuntime(data, 'arm64', 'system', expected), /system/);
+  await assert.rejects(rt.deleteRuntime(data, 'arm64', current, expected), /current/);
+  await assert.rejects(rt.deleteRuntime(data, 'arm64', id, { current, previous: '-' }), /selection changed/);
+  fs.mkdirSync(path.join(data, 'update.lock'));
+  await assert.rejects(rt.deleteRuntime(data, 'arm64', id, expected), /another update/);
+  fs.rmdirSync(path.join(data, 'update.lock'));
+  fs.writeFileSync(path.join(root, 'foreign'), 'unowned');
+  await assert.rejects(rt.deleteRuntime(data, 'arm64', id, expected), /unexpected files/);
+  fs.unlinkSync(path.join(root, 'foreign'));
+  fs.chmodSync(root, 0o755);
+  await assert.rejects(rt.deleteRuntime(data, 'arm64', id, expected), /0700/);
+  fs.chmodSync(root, 0o700);
+  const original = path.join(data, 'outside');
+  fs.renameSync(path.join(root, 'node_modules'), original);
+  fs.symlinkSync(original, path.join(root, 'node_modules'));
+  assert.ok(!rt.inventory(data, 'arm64', null).runtimes.find(item => item.id === id).valid);
+  await assert.rejects(rt.deleteRuntime(data, 'arm64', id, expected), /unsafe/);
+  await assert.rejects(rt.rollback(data, '', { arch: 'arm64' }), /unsafe/);
+  assert.ok(fs.existsSync(path.join(original, '@openai/codex/package.json')));
+  assert.deepEqual(rt.selection(data), expected);
+});
+test('deletion detects other managed server homes, uncertain state, and a live executable without reading its arguments', async t => {
+  const data = fixture(t), id = await addRuntime(data, '0.180.0');
+  await addRuntime(data, '0.179.0');
+  const old = rt.selection(data), root = path.join(data, 'runtimes', id);
+  const active = path.join(data, 'servers', 'a'.repeat(32), 'active');
+  fs.mkdirSync(active, { mode: 0o700, recursive: true });
+  const target = () => rt.inventory(data, 'arm64', null).runtimes.find(item => item.id === id);
+  assert.ok(target().protected);
+  await assert.rejects(rt.deleteRuntime(data, 'arm64', id, old));
+  const command = [process.execPath, path.join(root, launcherPath)];
+  fs.writeFileSync(path.join(active, 'launch.json'), JSON.stringify({ command }), { mode: 0o600 });
+  assert.ok(target().running);
+  await assert.rejects(rt.deleteRuntime(data, 'arm64', id, old), /running/);
+  fs.rmSync(active, { recursive: true });
+  const bash = spawnSync('bash', ['--noprofile', '--norc', '-c', 'type -P bash'],
+    { encoding: 'utf8', env: { PATH: process.env.PATH, HOME: data } }).stdout.trim();
+  const executable = path.join(root, binaryPath);
+  fs.copyFileSync(bash, executable);
+  const child = spawn(executable, ['--noprofile', '--norc', '-c', 'echo ready; read -r -t 10 value'], { env: { HOME: data } });
+  visiblePIDs.add(String(child.pid));
+  try {
+    const ready = await Promise.race([events.once(child.stdout, 'data'), events.once(child, 'exit')]);
+    assert.equal(String(ready[0]).trim(), 'ready');
+    // An unreadable same-user process must prevent deletion even when
+    // the main binary cannot be positively identified as running.
+    const stat = fs.statSync;
+    try {
+      fs.statSync = (file, ...args) => {
+        if (file === `/proc/${child.pid}/exe`) throw Object.assign(Error('hidden'), { code: 'EACCES' });
+        return stat(file, ...args);
+      };
+      assert.ok(target().protected);
+      await assert.rejects(rt.deleteRuntime(data, 'arm64', id, old), /cannot verify runtime usage/);
+      assert.deepEqual(rt.selection(data), old);
+    } finally { fs.statSync = stat; }
+    assert.ok(target().running);
+    await assert.rejects(rt.deleteRuntime(data, 'arm64', id, old), /running/);
+    // The process continues to own its inode even after its path changes.
+    fs.renameSync(executable, path.join(path.dirname(executable), 'codex-code-mode-host'));
+    fs.copyFileSync(bash, executable);
+    assert.ok(target().running);
+    await assert.rejects(rt.deleteRuntime(data, 'arm64', id, old), /running/);
+    assert.deepEqual(rt.selection(data), old);
+  } finally {
+    visiblePIDs.delete(String(child.pid));
+    child.stdin.end();
+    if (child.exitCode === null && child.signalCode === null) await events.once(child, 'exit');
+  }
+  assert.ok(!target().protected);
+});
+test('failed rollback-reference update restores a detached runtime, success clears only its own reference', async t => {
+  const data = fixture(t), other = await addRuntime(data, '0.178.0'), id = await addRuntime(data, '0.180.0');
+  const current = await addRuntime(data, '0.179.0'), old = rt.selection(data);
+  await rt.deleteRuntime(data, 'arm64', other, old);
+  assert.deepEqual(rt.selection(data), old);
+  const dir = path.join(data, 'runtimes', id), rename = fs.renameSync;
+  fs.mkdirSync(path.join(dir, 'node_modules/.bin'), { mode: 0o700 });
+  fs.symlinkSync('../@openai/codex/bin/codex.js', path.join(dir, 'node_modules/.bin/codex'));
+  try {
+    fs.renameSync = (from, to) => {
+      if (to === path.join(data, 'selection')) throw Error('injected selection failure');
+      return rename(from, to);
+    };
+    await assert.rejects(rt.deleteRuntime(data, 'arm64', id, old), /injected selection failure/);
+  } finally { fs.renameSync = rename; }
+  assert.deepEqual(rt.selection(data), old);
+  assert.ok(fs.existsSync(dir));
+  await rt.deleteRuntime(data, 'arm64', id, old);
+  assert.deepEqual(rt.selection(data), { current, previous: '-' });
+  assert.deepEqual(fs.readdirSync(path.join(data, 'runtimes')), [current]);
+  assert.deepEqual(fs.readdirSync(data).sort(), ['runtimes', 'selection']);
+});
+test('a killed deletion retains the detached target, selection and lock for recovery', async t => {
+  const data = fixture(t), id = await addRuntime(data, '0.180.0');
+  await addRuntime(data, '0.179.0');
+  const old = rt.selection(data);
+  const child = spawnSync(process.execPath, ['--require', processFixture, '-e', `
+    const [modulePath, data, id] = process.argv.slice(1);
+    const rt = require(modulePath), fs = require('node:fs'), path = require('node:path');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (from === path.join(data, 'runtimes', id)) process.kill(process.pid, 'SIGKILL');
+    };
+    rt.deleteRuntime(data, 'arm64', id, rt.selection(data));
+  `, require.resolve('../src/runtime.cjs'), data, id], { env: { HOME: data } });
+  assert.equal(child.signal, 'SIGKILL');
+  assert.deepEqual(rt.selection(data), old);
+  assert.ok(fs.existsSync(path.join(data, 'update.lock')));
+  const stage = fs.readdirSync(data).find(name => name.startsWith('.delete-'));
+  assert.ok(fs.existsSync(path.join(data, stage, id, launcherPath)));
+  await assert.rejects(rt.deleteRuntime(data, 'arm64', id, old), /another update/);
+});
+test('progress uses a dedicated descriptor, preserves TTY styling and never propagates UI variables', async t => {
+  const data = fixture(t), id = await addRuntime(data, '0.180.0');
+  const current = await addRuntime(data, '0.179.0');
+  fs.writeFileSync(path.join(data, 'runtimes', id, launcherPath), `
+    if (Object.keys(process.env).some(key => key.startsWith('CODEX_TERMUX_UI_'))) process.exit(42);
+    console.log('codex-cli 0.180.0');
+  `);
+  const result = spawnSync(process.execPath, [require.resolve('../src/runtime.cjs'), 'install', data, 'arm64', '0.180.0', '', current], {
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe'], encoding: 'utf8',
+    env: { HOME: data, TERM: 'xterm', CODEX_TERMUX_UI_TTY: '1', CODEX_TERMUX_UI_PROGRESS_FD: '3' }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /\x1b\[1;32m\[Done\]/);
+  assert.match(result.stdout, /Activated installed Codex 0.180.0/);
+  assert.equal(result.output[3], '1\t4\tChecking available runtimes\n4\t4\tActivating Codex\n');
+  assert.deepEqual(rt.selection(data), { current: id, previous: current });
 });
 test('managed paths reject writable dirs, symlinks, and malformed selections', t => {
   const root = fixture(t), data = path.join(root, 'data');
@@ -189,7 +421,7 @@ test('managed paths reject writable dirs, symlinks, and malformed selections', t
   assert.throws(() => rt.selection(data));
 });
 test('installer environment clears auth and npm config; keeps native PATH and transport proxy', () => {
-  const keys = ['OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN', 'npm_config_registry', 'NODE_OPTIONS'];
+  const keys = ['OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN', 'CODEX_TERMUX_SERVER_TOKEN', 'CODEX_TERMUX_UI_TTY', 'npm_config_registry', 'NODE_OPTIONS'];
   const prior = Object.fromEntries(keys.map(k => [k, process.env[k]]));
   try {
     for (const k of keys) process.env[k] = 'private-fixture';

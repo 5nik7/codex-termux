@@ -45,7 +45,7 @@ class ServerTests(unittest.TestCase):
     def setUp(self):
         base.WrapperTests.setUp(self)
         (self.home / '.codex').mkdir()
-        fake = base.FAKE.replace("if (process.env.FIXTURE_READY)", SERVER + "\nif (process.env.FIXTURE_READY)")
+        fake = base.FAKE.replace("if (process.env.FIXTURE_WAIT)", SERVER + "\nif (process.env.FIXTURE_WAIT)")
         self.fake.write_text(fake.replace('#!/usr/bin/env node', '#!' + base.NODE, 1))
         self.data = self.root / 'private data 雪'
         self.env['CODEX_TERMUX_DATA_DIR'] = str(self.data)

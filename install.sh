@@ -5,6 +5,7 @@ umask 077
 
 # Shared human presentation, embedded at build time. Bash and normal utilities only.
 ui_output=${CODEX_TERMUX_OUTPUT:-auto} ui_color=${CODEX_TERMUX_COLOR:-auto} ui_width=80
+ui_progress_mode=${CODEX_TERMUX_PROGRESS-both} ui_progress_fd='' ui_progress_pid='' ui_progress_owner=''
 ui_pretty() {
   [[ $ui_output == pretty || ( $ui_output == auto && -t ${1:-1} && ${TERM:-dumb} != dumb ) ]]
 }
@@ -71,6 +72,113 @@ ui_message() {
   ui_span "$fd" "$role" "[$label]"; printf ' ' >&"$fd"
   ui_span "$fd" value "$UI_TEXT"; printf '\n' >&"$fd"
 }
+
+# A private pipe carries only phase numbers and short wrapper-owned labels.
+# The renderer never consumes the caller's stdin or controls its signal traps.
+ui_progress_start() {
+  ui_progress_stop
+  [[ -t 1 && -t 2 && $ui_output != raw && ${TERM:-dumb} != dumb ]] || return 0
+  case $ui_progress_mode in both|bar|spinner) ;; *) return 0 ;; esac
+  ui_progress_owner=$BASHPID
+  if exec {ui_progress_fd}> >(ui_progress_worker "$ui_progress_owner"); then
+    ui_progress_pid=$!
+    ui_progress_step "$@"
+  else ui_progress_fd=''; fi
+}
+ui_progress_step() {
+  [[ -n $ui_progress_fd ]] || return 0
+  # Isolate SIGPIPE so an unavailable display cannot abort maintenance.
+  (printf '%s\t%s\t%s\n' "$1" "$2" "$3" >&"$ui_progress_fd") 2>/dev/null || ui_progress_stop
+}
+ui_progress_stop() {
+  [[ -n $ui_progress_fd && $ui_progress_owner == "$BASHPID" ]] || return 0
+  # Descendants can inherit the write descriptor. Do not rely on EOF alone.
+  (printf 'stop\n' >&"$ui_progress_fd") 2>/dev/null || :
+  exec {ui_progress_fd}>&-
+  ui_progress_fd=''
+  wait "$ui_progress_pid" 2>/dev/null || :
+  ui_progress_pid='' ui_progress_owner=''
+}
+ui_progress_clear() {
+  ((drawn)) || return 0
+  # The renderer reserves space below the append point. Clear remaining
+  # cells after a resize without erasing a completed line or moving the cursor.
+  printf '\0337\033[1B\r\033[J\0338' >&2 || :
+  drawn=0
+}
+ui_progress_worker() {
+  local owner=$1 line status ticks=0 frame=0 dirty=1 drawn=0 stopping=0
+  local start=${EPOCHREALTIME:-} now rows cols step=0 total=0 label='' pattern='^[ -~]+$'
+  local spinner='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' fill='━' accent='' muted='' reset=''
+  trap 'ui_progress_clear' EXIT
+  trap 'stopping=1' INT TERM HUP
+  trap 'dirty=1' WINCH
+  case ${LC_ALL:-${LC_CTYPE:-${LANG:-C}}} in
+    *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) ;;
+    *) spinner='|/-\' fill='#' ;;
+  esac
+  if (( ${#fill} != 1 )); then spinner='|/-\' fill='#'; fi
+  if ui_colored 2; then accent=$'\e[1;36m'; muted=$'\e[2m'; reset=$'\e[0m'; fi
+  while (( ! stopping )) && kill -0 "$owner" 2>/dev/null; do
+    status=0
+    IFS= read -r -t 0.1 line || status=$?
+    if ((status == 0)); then
+      [[ $line != stop ]] || break
+      local next count text
+      IFS=$'\t' read -r next count text <<<"$line"
+      [[ $next =~ ^[1-9][0-9]{0,5}$ && $count =~ ^[1-9][0-9]{0,5}$ && $text =~ $pattern ]] || continue
+      ((next <= count)) || continue
+      step=$next total=$count label=$text
+    elif ((status > 128)); then ((ticks+=1))
+    else break; fi
+    ((step)) || continue
+    now=${EPOCHREALTIME:-}
+    if [[ -n $start && -n $now ]]; then
+      (( ${now/./} - ${start/./} >= 500000 )) || continue
+    else ((ticks >= 5)) || continue; fi
+    if ((dirty || frame % 5 == 0)); then
+      rows='' cols=''
+      read -r rows cols < <(stty size <&2 2>/dev/null) || :
+      [[ $rows =~ ^[1-9][0-9]{0,3}$ ]] || rows=24
+      [[ $cols =~ ^[1-9][0-9]{0,3}$ ]] || cols=80
+      dirty=0
+    fi
+    if ((rows >= 3 && cols >= 20)); then ui_progress_frame "$((cols - 1))"
+    else ui_progress_clear; fi
+    ((frame+=1))
+  done
+  ui_progress_clear
+  trap - EXIT
+}
+ui_progress_frame() {
+  local width=$1 top='' bottom='' prefix='' suffix='' percent='' full empty size pos=0 used
+  # Only completed phases contribute to the overall bar. A single wait has
+  # no meaningful percentage, so sweep a band across its track instead.
+  if [[ $ui_progress_mode != spinner ]]; then
+    if ((total > 1)); then percent=" $((100 * (step - 1) / total))%"; fi
+    size=$((width - 4 - ${#percent}))
+    if ((total > 1)); then used=$((size * (step - 1) / total))
+    else used=$((size / 4)); pos=$((frame % (size - used + 1))); fi
+    printf -v full '%*s' "$used" ''
+    printf -v empty '%*s' "$((size - used))" ''
+    empty=${empty// /-}
+    top="  [${muted}${empty:0:pos}${reset}${accent}${full// /"$fill"}${reset}${muted}${empty:pos}${reset}]${accent}${percent}${reset}"
+  fi
+  if [[ $ui_progress_mode != bar ]]; then prefix="${spinner:frame%${#spinner}:1}  "; fi
+  if ((total > 1)); then prefix+="$step/$total  "; fi
+  size=$((width - 2 - ${#prefix}))
+  if ((total > 1 && size >= ${#label} + 14)) && [[ $ui_progress_mode != spinner ]]; then
+    pos=$((frame % 8))
+    empty='-------'
+    suffix="  [${muted}${empty:0:pos}${reset}${accent}$fill$fill$fill${reset}${muted}${empty:pos}${reset}]"
+  fi
+  bottom="  ${accent}$prefix${reset}${label:0:size}$suffix"
+  # IND reserves two blank lines even at the bottom margin. Save/restore
+  # within one write and address the real bottom, independent of sampled rows.
+  drawn=1
+  printf '\033D\033D\033[2A\0337\033[1B\r\033[J\033[9999B\033[1A%s\033[1B\r%s\0338' "$top" "$bottom" >&2
+}
+
 ui_log_line() {
   local line=$1 prefix='' rest role=info level suffix
   # Normalize only actual SGR styling. Never interpret backslash text or pass
@@ -158,7 +266,7 @@ ui_run_stream() {
   return "$result"
 }
 
-readonly PACKAGE_TOOL_VERSION=0.4.5
+readonly PACKAGE_TOOL_VERSION=0.5.0
 readonly PACKAGE_DEFAULT_ACTION=install
 readonly PACKAGE_RELEASES=https://github.com/5nik7/codex-termux/releases
 readonly PACKAGE_FORMAT=codex-termux-package-1
@@ -172,7 +280,7 @@ package_yes=0 package_check=0 package_dry=0 package_repair=0 package_recover=0 p
 package_output=${CODEX_TERMUX_OUTPUT:-auto}
 package_requested='' package_version='' package_installed='' package_root='' package_current=''
 package_tmp='' package_lock='' package_transaction='' package_active=0 package_owned=0
-package_reset='' package_cyan='' package_green='' package_yellow='' package_red='' package_dim=''
+package_reset='' package_cyan='' package_green='' package_yellow='' package_dim=''
 package_magenta='' package_white=''
 declare -A package_hashes=()
 
@@ -184,10 +292,12 @@ package_line() {
   else printf '%s\n' "$*"; fi
 }
 package_note() {
+  ui_progress_stop
   if ui_pretty 2; then ui_message 2 info "$*"
   else ui_span 2 info '[info]'; printf ' %s\n' "$*" >&2; fi
 }
 package_die() {
+  ui_progress_stop
   if ui_pretty 2; then ui_message 2 error "$*"
   else ui_span 2 error '[error]'; printf ' %s\n' "$*" >&2; fi
   exit 1
@@ -207,12 +317,13 @@ package_newer() {
   return 1
 }
 package_style() {
+  case $ui_progress_mode in both|bar|spinner|none) ;; *) package_usage_error 'CODEX_TERMUX_PROGRESS requires both, bar, spinner, or none' ;; esac
   case $package_output in auto|pretty|raw) ;; *) package_usage_error '--output requires auto, pretty, or raw' ;; esac
   ui_output=$package_output; ui_color=$package_color
   case $package_color in auto|always|never) ;; *) package_usage_error '--color requires auto, always, or never' ;; esac
   if ui_colored 1; then
     package_reset=$'\e[0m'; package_cyan=$'\e[1;36m'; package_green=$'\e[1;32m'
-    package_yellow=$'\e[1;33m'; package_red=$'\e[1;31m'; package_dim=$'\e[2m'
+    package_yellow=$'\e[1;33m'; package_dim=$'\e[2m'
     package_magenta=$'\e[1;35m'; package_white=$'\e[37m'
   fi
 }
@@ -248,6 +359,7 @@ package_help() {
   package_row '--output MODE' 'auto | pretty | raw (default auto).'
   package_row '-h, --help' 'Show this help.'
   package_line ''
+  package_line 'CODEX_TERMUX_PROGRESS=both|spinner|bar|none controls terminal progress.'
   if [[ $package_action == install ]]; then
     package_line 'Local checkouts are detected beside install.sh; otherwise use Releases.'
   fi
@@ -255,6 +367,7 @@ package_help() {
   package_line 'Codex npm runtimes, credentials, and shell configuration are preserved.'
 }
 package_confirm() {
+  ui_progress_stop
   ((package_yes)) && return 0
   local answer fd
   if ! { exec {fd}<>/dev/tty; } 2>/dev/null; then
@@ -340,12 +453,25 @@ package_load_installed() {
   fi
   package_version=$candidate_version
 }
+# These utilities normally produce no text. Defer an unexpected diagnostic
+# until the progress footer is gone. Never capture piped script input.
+package_quiet() {
+  if [[ -z $ui_progress_fd ]]; then "$@"; return; fi
+  local status=0
+  "$@" >"$package_tmp/out" 2>"$package_tmp/err" || status=$?
+  if [[ -s $package_tmp/out || -s $package_tmp/err ]]; then
+    ui_progress_stop
+    cat -- "$package_tmp/out"
+    cat -- "$package_tmp/err" >&2
+  fi
+  return "$status"
+}
 package_download() {
   local url=$1 destination=$2
   if command -v curl >/dev/null 2>&1; then
-    curl -q --fail --location --silent --show-error --globoff --proto '=https' --proto-redir '=https' --max-redirs 5 --max-filesize 2097152 --connect-timeout 10 --max-time 90 --retry 1 --output "$destination" "$url"
+    package_quiet curl -q --fail --location --silent --show-error --globoff --proto '=https' --proto-redir '=https' --max-redirs 5 --max-filesize 2097152 --connect-timeout 10 --max-time 90 --retry 1 --output "$destination" "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget --no-config --no-netrc --no-cookies --hsts-file "$package_tmp/wget-hsts" --https-only --max-redirect=5 --timeout=30 --tries=2 -q -O "$destination" "$url"
+    package_quiet wget --no-config --no-netrc --no-cookies --hsts-file "$package_tmp/wget-hsts" --https-only --max-redirect=5 --timeout=30 --tries=2 -q -O "$destination" "$url"
   else package_die 'curl or wget is required to download releases'; fi
 }
 package_manifest() {
@@ -369,28 +495,33 @@ package_manifest() {
   package_read_version "$dir/VERSION"
   [[ $package_version == "$expected" ]] || package_die 'downloaded release version changed during resolution'
   # Bash-only syntax checks: no release file is executed before activation.
-  for name in codex-termux install.sh uninstall.sh codex-termux.bash; do bash -n "$dir/$name"; done
+  for name in codex-termux install.sh uninstall.sh codex-termux.bash; do package_quiet bash -n "$dir/$name"; done
   local marker=''; while IFS= read -r line; do
     if [[ $line == readonly\ WRAPPER_VERSION=* ]]; then marker=${line#*=}; break; fi
   done <"$dir/codex-termux"
   [[ $marker == "$package_version" ]] || package_die 'wrapper and package versions disagree'
 }
 package_fetch_payload() {
-  local i asset
+  local i asset total=$((${#PACKAGE_ASSETS[@]} + 2))
   mkdir -- "$package_tmp/payload"
+  ui_progress_start 1 "$total" 'Reading wrapper manifest'
   if [[ -n $package_source ]]; then
     package_regular "$package_source/PACKAGE-SHA256SUMS" 4096
     cp -- "$package_source/PACKAGE-SHA256SUMS" "$package_tmp/payload/SHA256SUMS"
     for i in "${!PACKAGE_ASSETS[@]}"; do
+      ui_progress_step "$((i + 2))" "$total" "Copying ${PACKAGE_ASSETS[i]}"
       package_regular "$package_source/${PACKAGE_SOURCES[i]}"
-      cp -- "$package_source/${PACKAGE_SOURCES[i]}" "$package_tmp/payload/${PACKAGE_ASSETS[i]}"
+      package_quiet cp -- "$package_source/${PACKAGE_SOURCES[i]}" "$package_tmp/payload/${PACKAGE_ASSETS[i]}"
     done
   else
     package_download "$PACKAGE_RELEASES/download/v$package_version/SHA256SUMS" "$package_tmp/payload/SHA256SUMS"
-    for asset in "${PACKAGE_ASSETS[@]}"; do
+    for i in "${!PACKAGE_ASSETS[@]}"; do
+      asset=${PACKAGE_ASSETS[i]}
+      ui_progress_step "$((i + 2))" "$total" "Downloading $asset"
       package_download "$PACKAGE_RELEASES/download/v$package_version/$asset" "$package_tmp/payload/$asset"
     done
   fi
+  ui_progress_step "$total" "$total" 'Verifying wrapper files'
   package_manifest "$package_tmp/payload"
 }
 package_validate_links() {
@@ -448,7 +579,7 @@ package_refresh_man_index() {
     package_note 'Manual index not refreshed: retain and review mandoc.db / mandoc.db~.'
     return 0
   fi
-  if ! makewhatis "$directory"; then
+  if ! package_quiet makewhatis "$directory"; then
     package_note "Manual index refresh failed; retry makewhatis for: $directory"
   fi
 }
@@ -485,6 +616,7 @@ package_restore() {
 package_cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
+  ui_progress_stop
   if ((package_active)); then
     if package_restore "$package_transaction"; then
       package_note 'the incomplete operation was rolled back; original entries were restored'
@@ -499,7 +631,9 @@ package_cleanup() {
   exit "$status"
 }
 package_apply_install() {
+  ui_progress_start 1 3 'Backing up wrapper files'
   package_begin
+  ui_progress_step 2 3 "Installing codex-termux $package_version"
   local version_dir manual_dir i dest temp
   version_dir=$(mktemp -d "$package_root/releases/$package_version.XXXXXXXX")
   cp -- "$package_tmp/payload/"* "$version_dir/"
@@ -529,7 +663,9 @@ package_apply_install() {
   mv -fT -- "$temp" "$package_root/current"
   rm -- "$package_root/pending"
   package_active=0
+  ui_progress_step 3 3 'Refreshing manual index'
   package_refresh_man_index
+  ui_progress_stop
   if ui_pretty 1; then ui_message 1 success "codex-termux $package_version installed."
   else printf '\n%s[done]%s codex-termux %s installed.\n' "$package_green" "$package_reset" "$package_version"; fi
   package_line "Backups retained: $package_transaction"
@@ -537,20 +673,24 @@ package_apply_install() {
   package_line 'Fresh Termux: codex-termux setup, then codex-termux login'
 }
 package_apply_uninstall() {
+  ui_progress_start 1 3 'Backing up wrapper files'
   package_begin
+  ui_progress_step 2 3 'Removing wrapper links'
   local relative
   for relative in "${PACKAGE_LINKS[@]}"; do rm -f -- "$package_prefix/$relative"; done
   rm -- "$package_root/current"
   rm -- "$package_root/pending"
   package_active=0
+  ui_progress_step 3 3 'Refreshing manual index'
   package_refresh_man_index
+  ui_progress_stop
   if ui_pretty 1; then ui_message 1 success 'Wrapper command, completions, manual, and documentation links removed.'
   else printf '\n%s[done]%s Wrapper command, completions, manual, and documentation links removed.\n' "$package_green" "$package_reset"; fi
   package_line 'Codex npm runtimes, credentials, configuration, and shell startup are unchanged.'
   package_line "Recovery copies and package history retained: $package_root"
 }
 package_main() {
-  local flag source_explicit=0 prefix_explicit=0 here i
+  local flag source_explicit=0 here i
   local -A seen=()
   while (($#)); do
     flag=$1; shift
@@ -564,7 +704,7 @@ package_main() {
         (($#)) && [[ -n $1 ]] || package_usage_error "$flag requires a value"
         case $flag in
           --source) package_source=$1; source_explicit=1 ;;
-          --prefix) package_prefix=$1; prefix_explicit=1 ;;
+          --prefix) package_prefix=$1 ;;
           --version) package_requested=$1; package_remote=1 ;;
           --color) package_color=$1; ui_color=$1 ;;
           --output) package_output=$1; ui_output=$1 ;;
@@ -580,6 +720,7 @@ package_main() {
   (( ! package_recover || (! source_explicit && ! package_remote && ! package_repair && ! package_check) )) || package_usage_error '--recover cannot install or download a package'
   [[ -z $package_requested ]] || package_valid_version "$package_requested" || package_usage_error '--version must be X.Y.Z'
   package_style
+  command -v cat >/dev/null 2>&1 || ui_progress_mode=none
   for flag in sha256sum stat id readlink mktemp cp mv ln rm rmdir mkdir chmod dirname bash; do command -v "$flag" >/dev/null 2>&1 || package_die "required utility missing: $flag"; done
   package_validate_prefix
   local temp_base=${TMPDIR:-${PREFIX:+$PREFIX/tmp}}; temp_base=${temp_base:-/tmp}
@@ -596,7 +737,9 @@ package_main() {
     (( ! package_dry )) || return 0
     package_confirm 'Restore the recorded package entries?' || { package_line 'Cancelled. Nothing changed.'; return; }
     package_acquire
+    ui_progress_start 1 1 'Restoring wrapper files'
     package_restore "$package_root/backups/$transaction" || package_die 'recovery refused a conflicting edit; backups are intact'
+    ui_progress_stop
     package_line 'Recovery completed.'; return
   fi
   if [[ $package_action == uninstall ]]; then
@@ -619,7 +762,9 @@ package_main() {
     package_read_version "$package_source/VERSION"
   elif [[ -n $package_requested ]]; then package_version=$package_requested
   else
+    ((package_dry)) || ui_progress_start 1 1 'Checking wrapper release'
     package_download "$PACKAGE_RELEASES/latest/download/VERSION" "$package_tmp/VERSION"
+    ui_progress_stop
     package_read_version "$package_tmp/VERSION"
   fi
   package_heading 'Install / update wrapper package'
