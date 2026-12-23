@@ -37,7 +37,8 @@ class RuntimeCLI(unittest.TestCase):
         # Only the embedded Node helper sees this test preloader. Replace the
         # HTTPS transport, keeping real metadata validation, cache and locking.
         mock = self.root / 'registry.cjs'
-        mock.write_text(r"""
+        processes = json.dumps(str(base.ROOT / 'tests/fixture-processes.cjs'))
+        mock.write_text(f"require({processes});\n" + r"""
 const https = require('node:https'), events = require('node:events');
 https.get = (url, options, start) => {
   const req = new events.EventEmitter();

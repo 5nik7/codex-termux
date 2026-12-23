@@ -8,6 +8,14 @@ tests passed again under umask 077. Generated artifacts, package checksums,
 96 local documentation targets and whitespace checks passed. The local
 host lacked groff. The separate Ubuntu workflow checks groff rendering.
 
+The first hosted Linux run could not verify runtime usage against the
+runner's shared process list. Linux inventory and deletion fixtures now
+enumerate only the test and its registered children, with real executable
+lookups. They also simulate a same-user permission denial and require
+deletion to fail with the selection intact. Native Termux tests retain
+their normal process view. This fixture change leaves the shipped
+runtime checks unchanged.
+
 On Android 15 ARM64, the 0.5.0 wrapper passed the isolated native PTY
 checks below for Codex 0.180.0 and the 0.179.0 control. All four cases
 reached the composer and exited 0 without an observed `openat2` or SIGSYS.

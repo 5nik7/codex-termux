@@ -7,6 +7,8 @@ const os = require('node:os');
 const net = require('node:net');
 const events = require('node:events');
 const { spawn, spawnSync } = require('node:child_process');
+const visiblePIDs = require('./fixture-processes.cjs');
+const processFixture = require.resolve('./fixture-processes.cjs');
 const rt = require('../src/runtime.cjs');
 
 function fixture(t) {
@@ -216,7 +218,7 @@ test('inventory is read-only, distinguishes duplicates including system, and kee
   assert.throws(() => rt.candidates(list, 'delete', current), /cannot delete/);
   assert.throws(() => rt.candidates(list, 'delete', 'system'), /cannot delete/);
   const cli = (...args) => spawnSync(process.execPath,
-    [require.resolve('../src/runtime.cjs'), 'inventory', data, 'arm64', system, ...args],
+    ['--require', processFixture, require.resolve('../src/runtime.cjs'), 'inventory', data, 'arm64', system, ...args],
     { env: { HOME: root, CODEX_TERMUX_UI_OUTPUT: 'pretty', CODEX_TERMUX_UI_COLOR: 'always' }, encoding: 'utf8' });
   assert.deepEqual(JSON.parse(cli('json').stdout), list);
   const fields = cli('delete', previous).stdout.trimEnd().split('\t');
@@ -315,9 +317,22 @@ test('deletion detects other managed server homes, uncertain state, and a live e
   const executable = path.join(root, binaryPath);
   fs.copyFileSync(bash, executable);
   const child = spawn(executable, ['--noprofile', '--norc', '-c', 'echo ready; read -r -t 10 value'], { env: { HOME: data } });
+  visiblePIDs.add(String(child.pid));
   try {
     const ready = await Promise.race([events.once(child.stdout, 'data'), events.once(child, 'exit')]);
     assert.equal(String(ready[0]).trim(), 'ready');
+    // An unreadable same-user process must prevent deletion even when
+    // the main binary cannot be positively identified as running.
+    const stat = fs.statSync;
+    try {
+      fs.statSync = (file, ...args) => {
+        if (file === `/proc/${child.pid}/exe`) throw Object.assign(Error('hidden'), { code: 'EACCES' });
+        return stat(file, ...args);
+      };
+      assert.ok(target().protected);
+      await assert.rejects(rt.deleteRuntime(data, 'arm64', id, old), /cannot verify runtime usage/);
+      assert.deepEqual(rt.selection(data), old);
+    } finally { fs.statSync = stat; }
     assert.ok(target().running);
     await assert.rejects(rt.deleteRuntime(data, 'arm64', id, old), /running/);
     // The process continues to own its inode even after its path changes.
@@ -327,6 +342,7 @@ test('deletion detects other managed server homes, uncertain state, and a live e
     await assert.rejects(rt.deleteRuntime(data, 'arm64', id, old), /running/);
     assert.deepEqual(rt.selection(data), old);
   } finally {
+    visiblePIDs.delete(String(child.pid));
     child.stdin.end();
     if (child.exitCode === null && child.signalCode === null) await events.once(child, 'exit');
   }
@@ -358,7 +374,7 @@ test('a killed deletion retains the detached target, selection and lock for reco
   const data = fixture(t), id = await addRuntime(data, '0.180.0');
   await addRuntime(data, '0.179.0');
   const old = rt.selection(data);
-  const child = spawnSync(process.execPath, ['-e', `
+  const child = spawnSync(process.execPath, ['--require', processFixture, '-e', `
     const [modulePath, data, id] = process.argv.slice(1);
     const rt = require(modulePath), fs = require('node:fs'), path = require('node:path');
     const rename = fs.renameSync;
