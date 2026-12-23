@@ -77,6 +77,7 @@ class ReleaseTests(unittest.TestCase):
             'docs/evidence/cli-consistency/initial-verifier.md',
             'docs/evidence/cli-consistency/remaining-suites.md',
             'tests/test_server.py', 'tests/test_runit.py', 'tools/native_server_smoke.py',
+            'tests/test_management.py', 'tools/native_tui_smoke.py',
             f'docs/releases/v{VERSION}.md',
             'docs/evidence/0.4.2/verification.json',
             'docs/evidence/0.4.2/verify.md',

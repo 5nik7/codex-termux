@@ -36,17 +36,35 @@ Standalone package tools accept `--output` and `CODEX_TERMUX_OUTPUT`. They do
 not read wrapper configuration. Delegation supplies the wrapper's effective
 mode; explicit package `--output` overrides it. Package `--color` remains separate.
 
+## Progress and runtime selection
+
+The wrapper shares a two-row Bash renderer with the package scripts. Set
+`CODEX_TERMUX_PROGRESS` or `progress` to `both` (default), `bar`, `spinner` or
+`none`. Standalone package tools use the environment only. Animation starts
+after 500 ms on eligible terminals, adapts to width and clears before
+prompts, pickers and results. Counts refer to completed stages. No elapsed-time
+estimate is implied. Wrapper-owned waits include local and network diagnostics,
+setup, runtime changes and package operations. Keep native streams, redirected
+reports, raw mode, JSON, completion, background checks and dry runs clear.
+
+Runtime Tab completion reads only local names and selection markers. Its
+suggestions may include a busy copy. The command picker checks eligibility
+and the final operation validates again under the update lock.
+
 ## Coverage matrix
 
 | Route | Pretty presentation | Literal/raw contract |
 | --- | --- | --- |
 | Root/server/package help | Existing semantic help roles and responsive/compact branding | Plain help with raw mode; no Node/network startup |
 | `--wrapper-info`, `manage check` | Runtime, prerequisites, versions and update policy as rows | Existing text; `--json` schema unchanged |
-| `manage config show` | Effective nonsecret settings with units | Literal key/value summary; adds the new `output` setting |
-| `manage config example` | Always literal | Reusable config data, including `output=auto` |
+| `manage config show` | Effective nonsecret settings with units | Literal key/value summary including `output` and `progress` |
+| `manage config example` | Always literal | Reusable config data including `output=auto` and `progress=both` |
 | `manage auth-check` | Saved-evidence status and recovery advice | Existing text/JSON and exit codes; no account-health claim |
 | Post-session auth notices | Warning and command hints on stderr | Existing notice text; no log contents or credentials printed |
-| `manage update`, `rollback` | Installed/latest rows, progress notices and activation results | Existing text/JSON, confirmation and runtime preservation |
+| `manage list` | Version, exact ID and status indicators | Plain rows or `--json` with schema version, selection and inventory |
+| `manage switch`, `delete`, `remove`, `rm` | Optional fzf picker, activation or deletion result. Removal defaults to No with a separate rollback warning | Tab inserts exact IDs only. Internal tab-separated snapshots stay private. Deletion requires interactive confirmation |
+| `manage update --check` | Installed and latest versions, interactive [Y/n] offer only when newer | JSON schema unchanged. JSON or any redirected stream means report only |
+| `manage update`, `rollback` | Validation and activation results | Bare update applies a newer stable version even in scripts. Pinned installs and rollback retain default-No confirmation or `--yes` |
 | `setup` | Checks, notices, prompts, outcomes and next steps | Existing operations; pkg/npm streams remain native |
 | `test` | DNS/HTTPS results and wrapper diagnostics | Existing results; delegated Codex Doctor remains native |
 | `--wrapper-dry-run` | Launch mode, runtime and argument count | Existing summary; argument values never displayed |
@@ -60,7 +78,7 @@ mode; explicit package `--output` overrides it. Package `--color` remains separa
 | `completion bash|zsh` | Always literal | Executable shell source, no presentation escapes |
 | Interactive Zsh completion menu | Shell-owned command, option and value groups. The opt-in Dots fzf-tab frontend styles candidates, descriptions, separators and the active group | Search matches candidate names in the Dots view. Insertion uses literal text. Ordinary Zsh uses its normal completion styles |
 | Internal URL/token/port/version exchanges and background workers | Always literal | Internal protocols unchanged; no presentation context passed to child processes |
-| `run`, `chatgpt`, `connect`, login/logout, top-level `status`/`doctor`, unknown commands | Wrapper notices only | Codex stdin/stdout/stderr and argument boundaries remain native |
+| `run`, `chatgpt`, `connect`, login/logout, top-level `status`/`doctor`, unknown commands | Wrapper notices only, including recovery guidance on an interactive exit 159 | Native streams, user argument boundaries and exit codes. Recognized 0.180.0 clients get a log directory override that disables file-based notices |
 
 ## Service and log details
 

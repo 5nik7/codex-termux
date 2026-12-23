@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Disposable integration tests. No real account, package install, or live config."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,8 +10,10 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import tempfile
+import termios
 import time
 import unittest
 
@@ -34,10 +37,11 @@ if (process.env.FIXTURE_AUTH_LOG) {
   fs.appendFileSync(process.env.FIXTURE_AUTH_LOG, new Date().toISOString() +
     ' ERROR codex_rmcp_client::event_notification_transport: codex_apps: HTTP 401: {"error":{"code":"token_expired","message":"private-log-fixture"}}\n');
 }
-if (process.env.FIXTURE_READY) fs.writeFileSync(process.env.FIXTURE_READY, String(process.pid));
 if (process.env.FIXTURE_WAIT) {
   process.on('SIGTERM', ()=>{process.exit(143)});
   process.on('SIGINT', ()=>{if(process.env.FIXTURE_INT_CONTINUE)fs.writeFileSync(process.env.FIXTURE_INT_CONTINUE,'received');else process.exit(130)});
+  // Advertise readiness only after the signal handlers have been installed.
+  if (process.env.FIXTURE_READY) fs.writeFileSync(process.env.FIXTURE_READY, String(process.pid));
   setTimeout(()=>process.exit(91), 8000);
 } else {
   if (args.includes('--with-api-key') || args.includes('stdin-fixture')) {
@@ -480,8 +484,52 @@ _codex_termux_complete; printf 'passed:%s\n' "${#COMPREPLY[@]}"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, 'update\nzsh\nself-update\n--check\nnever\nstart\nstatus\nchatgpt\n--chatgpt\nrestart\n--follow\nmanaged\nrunit\n--chatgpt\nliteral:0\npassed:0\n')
 
+    def completion_inventory(self):
+        data = self.home / 'runtime data'
+        self.env['CODEX_TERMUX_DATA_DIR'] = str(data)
+        self.env['TERMUX__PREFIX'] = str(self.prefix)  # ZLE temporarily shadows PREFIX.
+        self.env.pop('CODEX_TERMUX_CODEX_BIN', None)
+        launcher = self.prefix / 'lib/node_modules/@openai/codex/bin/codex.js'
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text('throw Error("completion must never launch Codex");')
+        current = 'v0.179.0-' + '1'*16
+        previous = 'v0.180.0-' + '2'*16
+        other = 'v0.180.0-' + '3'*16
+        runtimes = data / 'runtimes'
+        for name in [current, previous, other, 'v0.170.0-bad', 'v00.170.0-' + 'a'*16,
+                     'v0.170.0-$(touch hit)']:
+            entry = runtimes / name
+            entry.mkdir(parents=True)
+            (entry / 'identity.json').write_text('{}')
+        (runtimes / ('v0.175.0-' + 'a'*16)).symlink_to(runtimes / other)
+        unsafe = runtimes / ('v0.175.0-' + 'b'*16)
+        unsafe.mkdir()
+        (unsafe / 'identity.json').symlink_to(runtimes / other / 'identity.json')
+        (data / 'selection').write_text(f'1\n{current}\n{previous}\n')
+        return current, previous, other
+
     def test_server_and_connect_completion_contexts(self):
+        current, previous, other = self.completion_inventory()
         cases = [
+            (['manage', 'list', ''], {'--json'}),
+            (['manage', 'list', '--json', ''], set()),
+            (['manage', 'switch', ''], {'system', current, previous, other}),
+            (['manage', 'switch', previous, ''], set()),
+            (['manage', 'delete', ''], {previous, other}),
+            (['--wrapper-output', 'raw', 'manage', 'remove', ''], {previous, other}),
+            (['manage', 'rm', ''], {previous, other}),
+            (['manage', 'rm', other, ''], set()),
+            (['run', 'manage', 'switch', ''], set()),
+            (['delete', ''], set()),
+            (['manage', 'update', ''], {'--check', '--version', '--yes'}),
+            (['manage', 'update', '--check', ''], {'--json'}),
+            (['manage', 'update', '--check', '--json', ''], set()),
+            (['manage', 'update', '--yes', ''], {'--version'}),
+            (['manage', 'update', '--version', ''], set()),
+            (['manage', 'update', '--version', '0.180.0', ''], {'--yes'}),
+            (['manage', 'update', '--check', '--yes', ''], set()),
+            (['manage', 'update', '--check', '--check', ''], set()),
+            (['manage', 'rollback', '--yes', ''], set()),
             (['manage', 'server', 'start', ''], {'--backend', '--help', '--wait', '-w', '--auth', '--port'}),
             (['manage', 'server', 'start', '--backend', 'runit', ''], {'--help', '--wait', '-w'}),
             (['manage', 'server', 'start', '--backend', 'managed', ''], {'--help', '--auth', '--port'}),
@@ -528,11 +576,12 @@ _codex_termux || true
                     result = subprocess.run([shell, '-f' if shell == ZSH else '--norc', '-c', code,
                                              'fixture', 'codex-termux', *args],
                                             env={**self.env, 'COMPLETION': str(ROOT / 'completions' / file)},
-                                            text=True, capture_output=True, timeout=5)
+                                            cwd=self.home, text=True, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stderr, '')
                     self.assertEqual(set(filter(None, result.stdout.splitlines())), expected)
         self.assertFalse(self.record.exists())
+        self.assertFalse((self.home / 'hit').exists())
 
     def test_cached_update_prompt_decline_preserves_launch_and_no_update_suppresses_it(self):
         cache = self.home / '.cache/codex-termux'
@@ -640,6 +689,8 @@ printf '%s\n' "${COMPREPLY[@]}"
                 elif tag == 'options':
                     query([*route, word, ''])
         self.assertTrue({(), ('manage',), ('manage', 'server'), ('manage', 'server', 'start'),
+                         ('manage', 'list'), ('manage', 'switch'), ('manage', 'delete'),
+                         ('manage', 'remove'), ('manage', 'rm'),
                          ('manage', 'config', 'show'), ('connect', 'resume')} <= routes)
         for args in [('--wrapper-color', ''), ('--wrapper-banner', ''), ('--wrapper-output', ''),
                      ('completion', ''), ('connect', '--backend', ''),
@@ -652,6 +703,13 @@ printf '%s\n' "${COMPREPLY[@]}"
             self.assertEqual({tag for tag, _ in rows}, {'values'}, args)
         self.assertFalse(self.record.exists())
         self.assertEqual(list(self.home.iterdir()), [])
+        self.completion_inventory()
+        for operation in ('switch', 'delete', 'remove', 'rm'):
+            rows = query(('manage', operation, ''))
+            self.assertEqual({tag for tag, _ in rows}, {'values'}, operation)
+        (self.home / 'runtime data/selection').write_text('1\ninvalid\n-\n')
+        self.assertEqual(query(('manage', 'rm', '')), [])
+        self.assertFalse(self.record.exists())
         print(f'Completion audit: {len(routes)} command contexts, {len(checked)} queries.', flush=True)
 
     @unittest.skipUnless(ZSH, 'Zsh is not installed')
@@ -716,7 +774,7 @@ words=(codex-termux manage uninstall --dry); CURRENT=4; _codex_termux
 '''
         result = subprocess.run([ZSH, '-f', '-c', script], env={**self.env, 'ZDOTDIR': str(self.home), 'COMPLETION': str(ROOT / 'completions/_codex-termux')}, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('update:Check or install Codex npm runtime', result.stdout)
+        self.assertIn('update:Install a newer stable Codex runtime', result.stdout)
         self.assertIn('zsh:Zsh completion with descriptions', result.stdout)
         self.assertIn('self-update:Update wrapper, completion and manual', result.stdout)
         self.assertIn('--check:Compare wrapper versions only', result.stdout)
@@ -730,12 +788,15 @@ words=(codex-termux manage uninstall --dry); CURRENT=4; _codex_termux
         self.actual_tab_completion(BASH)
 
     def actual_tab_completion(self, shell):
-        # No live dotfiles, startup files, package work or external commands on Tab.
+        # No live dotfiles, startup files, package work or Codex discovery on Tab.
+        current, previous, other = self.completion_inventory()
         completion = 'completions/_codex-termux' if shell == ZSH else 'completions/codex-termux.bash'
         args = [shell, '-f'] if shell == ZSH else [shell, '--noprofile', '--norc', '-i']
         setup = 'autoload -Uz compinit; compinit -D -i; ' if shell == ZSH else ''
         child, master = pty.fork()
         if child == 0:
+            os.chdir(self.home)
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
             os.execve(shell, args, {**self.env, 'ZDOTDIR': str(self.home), 'PS1': 'CT_PROMPT> '})
         transcript = b''
         try:
@@ -750,9 +811,14 @@ words=(codex-termux manage uninstall --dry); CURRENT=4; _codex_termux
                 self.assertIn(needle, transcript)
             until(b'CT_PROMPT>')
             send(setup + "source '" + str(ROOT / completion) + "'; function codex-termux { printf 'COMPLETED:%s\\n' \"$*\"; }; printf 'READY_MARK\\n'\n")
-            until(b'READY_MARK\r\n')
+            # A cold compinit scans the installed fpath and can take >5 s on Android.
+            until(b'READY_MARK\r\n', seconds=15)
             send('codex-termux manage up\t\n')
             until(b'COMPLETED:manage update')
+            send('codex-termux manage li\t--js\t\n')
+            until(b'COMPLETED:manage list --json')
+            send('codex-termux manage update --ch\t--js\t\n')
+            until(b'COMPLETED:manage update --check --json')
             send('codex-termux manage server star\t\n')
             until(b'COMPLETED:manage server start')
             send('codex-termux manage server start --auth ch\t\n')
@@ -775,6 +841,26 @@ words=(codex-termux manage uninstall --dry); CURRENT=4; _codex_termux
             until(b'COMPLETED:--wrapper-output pretty manage server status')
             send('codex-termux manage self-update --output ra\t\n')
             until(b'COMPLETED:manage self-update --output raw')
+            send('codex-termux manage switch v0.179\t\n')
+            until(f'COMPLETED:manage switch {current}'.encode())
+            if shutil.which('fzf', path=self.env['PATH']):
+                for action in ('switch', 'delete', 'remove', 'rm', 'cancel'):
+                    command = 'rm' if action == 'cancel' else action
+                    transcript = b''
+                    send(f'codex-termux manage {command} \t')
+                    until(other.encode())
+                    if action == 'cancel':
+                        send('\x1b')
+                        selected = ''
+                    else:
+                        send('22222222')
+                        until(b'1/4' if action == 'switch' else b'1/2')
+                        send('\r')
+                        selected = previous + ' '
+                    until(b'\x1b[?1049l')
+                    # A suffix typed before Enter proves Tab only edited the line.
+                    send(' sentinel\r')
+                    until(f'COMPLETED:manage {command} {selected}sentinel'.encode())
             send('exit\n')
             _, status = os.waitpid(child, 0)
             self.assertEqual(os.waitstatus_to_exitcode(status), 0)

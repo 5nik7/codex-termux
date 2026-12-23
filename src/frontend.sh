@@ -9,13 +9,14 @@ readonly WRAPPER_VERSION=@@VERSION@@
 runtime_dir='' proxy_pid='' child_pid='' proxy_url='' node_bin='' ca_bundle=''
 codex_kind='' codex_launcher='' installed_version='' selected_runtime=system previous_runtime=-
 color=auto banner=auto output=auto auto_update=ask update_interval=86400 proxy_connect_timeout=10000
+progress=both report_tty=''
 proxy_allow='' codex_bin='' configured_ca='' debug=0 no_update=0 config_disabled=0
 config_file='' data_dir='' cache_dir='' arch='' pending_cache='' original_action=''
 config_explicit=0
 auth_notice=auto auth_log='' auth_monitor_log=''
 connect_backend=runit runit_port=4511
-declare -a codex_command=() prefix_args=()
-reset='' bold='' accent='' muted='' command_color='' option_color='' description_color='' heading_color=''
+declare -a codex_command=() prefix_args=() tui_args=()
+reset='' accent='' muted='' command_color='' option_color='' description_color='' heading_color=''
 
 say() { printf '%s\n' "$*"; }
 emit() { local row; while IFS= read -r row; do printf '%s\n' "$row"; done; }
@@ -31,7 +32,7 @@ report() {
   if [[ $banner == always ]]; then header; fi
   ui_section 1 "$1"
 }
-die() { note "error: $*"; exit 1; }
+die() { ui_progress_stop; note "error: $*"; exit 1; }
 usage_error() { note "error: $*"; exit 2; }
 trace() { if ((debug)); then note "debug: $*"; fi; }
 is_termux() { [[ -n ${TERMUX_VERSION:-} || ${PREFIX:-} == /data/data/*/files/usr ]]; }
@@ -60,7 +61,7 @@ configure() {
       [[ -z ${seen[$key]+yes} ]] || die 'duplicate configuration key'
       seen[$key]=1
       case $key in
-        color|banner|output|auto_update|update_interval|proxy_connect_timeout|proxy_allow|codex_bin|auth_notice|auth_log|connect_backend|runit_port) printf -v "$key" '%s' "$value" ;;
+        color|banner|output|progress|auto_update|update_interval|proxy_connect_timeout|proxy_allow|codex_bin|auth_notice|auth_log|connect_backend|runit_port) printf -v "$key" '%s' "$value" ;;
         ca_bundle) configured_ca=$value ;;
         *) die 'unknown configuration key' ;;
       esac
@@ -68,6 +69,7 @@ configure() {
   fi
   color=${CODEX_TERMUX_COLOR-$color}; banner=${CODEX_TERMUX_BANNER-$banner}
   output=${CODEX_TERMUX_OUTPUT-$output}
+  progress=${CODEX_TERMUX_PROGRESS-$progress}
   auto_update=${CODEX_TERMUX_AUTO_UPDATE-$auto_update}
   update_interval=${CODEX_TERMUX_UPDATE_INTERVAL-$update_interval}
   proxy_connect_timeout=${CODEX_TERMUX_PROXY_CONNECT_TIMEOUT-$proxy_connect_timeout}
@@ -86,7 +88,8 @@ configure() {
     case $key in color) color=$value ;; banner) banner=$value ;; output) output=$value ;; esac
   done
   case $output in auto|pretty|raw) ;; *) usage_error 'output must be auto, pretty, or raw' ;; esac
-  ui_output=$output; ui_color=$color
+  case $progress in both|spinner|bar|none) ;; *) die 'progress must be both, spinner, bar, or none' ;; esac
+  ui_output=$output; ui_color=$color; ui_progress_mode=$progress
   case $color in auto|always|never) ;; *) usage_error 'color must be auto, always, or never' ;; esac
   case $banner in auto|always|never) ;; *) usage_error 'banner must be auto, always, or never' ;; esac
   case $auto_update in ask|notify|off) ;; *) die 'auto_update must be ask, notify, or off' ;; esac
@@ -110,7 +113,7 @@ configure() {
   [[ $auth_log == /* && $auth_log != / ]] && ! has_control "$auth_log" || die 'auth_log must be an absolute literal path'
   ((no_update)) && auto_update=off
   if ui_colored 1; then
-    reset=$'\e[0m'; bold=$'\e[1m'; accent=$'\e[1;36m'; muted=$'\e[2m'
+    reset=$'\e[0m'; accent=$'\e[1;36m'; muted=$'\e[2m'
     command_color=$'\e[1;32m'; option_color=$'\e[1;33m'
     description_color=$'\e[37m'; heading_color=$'\e[1;35m'
   fi
@@ -159,7 +162,7 @@ usage() {
   help_row "$command_color" doctor 'Codex doctor --all, or supplied options.'
   help_row "$command_color" test 'Check DNS, proxy/TLS, and Doctor.'
   help_row "$command_color" 'setup [--yes] [--version V]' 'Prepare fresh Termux dependencies.'
-  help_row "$command_color" manage 'Check, update, roll back, or uninstall.'
+  help_row "$command_color" manage 'Manage Codex runtimes, services and the wrapper.'
   help_row "$command_color" completion 'Emit Bash or Zsh completion.'
   printf '\n%sWrapper options%s (before the command)\n' "$heading_color" "$reset"
   help_row "$option_color" '-h, --help' 'This help.'
@@ -176,15 +179,19 @@ usage() {
   printf '\n%sMaintenance%s\n' "$heading_color" "$reset"
   help_row "$command_color" 'manage check [--json]' 'Local prerequisite checks.'
   help_row "$command_color" 'manage auth-check [--json]' 'Inspect saved MCP token-expiry errors.'
-  help_row "$command_color" 'manage update [--check]' 'Update the Codex npm runtime.'
-  help_row "$option_color" '  --check [--json]' 'Check npm updates without installing.'
-  help_row "$option_color" '  [--yes] [--version X.Y.Z]' 'Authorize/pin npm installation.'
+  help_row "$command_color" 'manage list [--json]' 'Show installed Codex runtimes and exact IDs.'
+  help_row "$command_color" 'manage switch [VERSION|ID]' 'Activate a runtime or system npm. Omit for fzf.'
+  help_row "$command_color" 'manage delete [VERSION|ID]' 'Confirm removal. Omit the ID for fzf.'
+  help_row "$command_color" 'manage remove, manage rm' 'Aliases for manage delete.'
+  help_row "$command_color" 'manage update [--yes]' 'Activate a newer stable Codex without asking.'
+  help_row "$option_color" '  --check [--json]' 'Offer an update [Y/n]. JSON and pipes only report.'
+  help_row "$option_color" '  --version X.Y.Z [--yes]' 'Pin a version. Confirm unless --yes is given.'
   help_row "$command_color" 'manage server COMMAND' 'Control codex-remote through Termux sv.'
   help_row "$command_color" '  start|stop|restart|status' 'Lifecycle and native runit status.'
   help_row "$command_color" '  enable|disable|is-enabled' 'Control or inspect service autostart.'
   help_row "$command_color" '  logs|check|help' 'Existing logs, authenticated check, or details.'
   help_row "$option_color" '  --backend runit|managed' 'Override configured backend (default runit).'
-  help_row "$command_color" 'manage rollback' 'Restore the previous npm runtime.'
+  help_row "$command_color" 'manage rollback [--yes]' 'Restore the previous npm runtime.'
   help_row "$command_color" 'manage self-update [--check]' 'Update this wrapper package.'
   help_row "$command_color" 'manage uninstall [--dry-run]' 'Remove wrapper package files.'
   help_row "$option_color" '  --help' 'Show the package tool options.'
@@ -195,6 +202,9 @@ usage() {
   say "  --version remains Codex's version (not the wrapper)."
   say '  Unknown commands/options pass through unchanged.'
   say '  Use run COMMAND to bypass wrapper command names.'
+  say '  Runtime Tab inserts an ID. Press Enter to execute.'
+  say '  On 0.180.0, interactive clients disable diagnostic file logs to avoid SIGSYS.'
+  say '  Set progress=both|spinner|bar|none in the wrapper config.'
   say '  Auto-checks run in the background on eligible TUI launches.'
   say '  A cached update is offered at a later launch; default is No.'
   say '  Eligible TUI exits show hints for newly logged token expiry.'
@@ -258,7 +268,8 @@ runtime() {
   local -a runner=()
   ui_size 1
   [[ $1 == proxy ]] && runner=(exec)
-  CODEX_TERMUX_UI_OUTPUT=$output CODEX_TERMUX_UI_COLOR=$color CODEX_TERMUX_UI_COLUMNS=${COLUMNS:-$ui_width} NODE_OPTIONS='' NODE_PATH='' "${runner[@]}" "$node_bin" - "$@" <<'CODEX_TERMUX_NODE'
+  CODEX_TERMUX_UI_PROGRESS_FD=${ui_progress_fd:-} CODEX_TERMUX_UI_TTY=${report_tty:-} \
+    CODEX_TERMUX_UI_OUTPUT=$output CODEX_TERMUX_UI_COLOR=$color CODEX_TERMUX_UI_COLUMNS=${COLUMNS:-$ui_width} NODE_OPTIONS='' NODE_PATH='' "${runner[@]}" "$node_bin" - "$@" <<'CODEX_TERMUX_NODE'
 @@RUNTIME@@
 CODEX_TERMUX_NODE
 }
@@ -284,6 +295,7 @@ update_interval=86400
 color=auto
 banner=auto
 output=auto
+progress=both
 proxy_connect_timeout=10000
 auth_notice=auto
 connect_backend=runit
@@ -314,8 +326,10 @@ probe_version() {
 info() {
   local mode=${1:-text} node_status=missing codex_status=missing ca_status=missing
   require_termux
+  [[ $mode == json ]] || ui_progress_start 1 1 'Checking local prerequisites'
   if resolve_node; then node_status=present; if resolve_codex && probe_version; then codex_status=working; fi; fi
   if find_ca_bundle; then ca_status=present; fi
+  ui_progress_stop
   if [[ $mode == json ]]; then
     # Values are enums or validated versions; no arbitrary paths or env values.
     printf '{"schema_version":1,"wrapper_version":"%s","node":"%s","codex":"%s","codex_version":' "$WRAPPER_VERSION" "$node_status" "$codex_status"
@@ -334,16 +348,131 @@ info() {
     ui_field 1 'CA bundle' "$ca_status" "$role"
     ui_field 1 'Automatic updates' "$auto_update"
     ui_field 1 'Check interval' "$update_interval seconds"
-    human info 'Updates require confirmation. Sandbox/approval settings are passed through.'
+    human info 'Bare manage update installs newer releases without asking. Cached offers default to No.'
   else
     header
     say "Wrapper: $WRAPPER_VERSION"
     say "Node: $node_status | Codex: $codex_status ${installed_version:-}"
     say "Runtime: ${codex_kind:-none} | CA bundle: $ca_status"
     say "Automatic updates: $auto_update (check interval ${update_interval}s)"
-    say 'Updates require confirmation. Sandbox/approval settings are passed through.'
+    say 'Bare manage update installs newer releases without asking. Cached offers default to No.'
   fi
   [[ $node_status == present && $codex_status == working && $ca_status == present ]]
+}
+# Only finite wrapper reports use this bridge. Keep diagnostics separate from
+# returned data and display both after clearing the footer, even on failure.
+maintenance_runtime() {
+  local destination=$1 stages=$2 activity=$3
+  shift 3
+  maintenance_report "$destination" "$stages" "$activity" runtime "$@"
+}
+maintenance_report() {
+  local target=$1 total=$2 label=$3 result='' status=0 report_tty='' file reader writer
+  shift 3
+  ui_progress_start 1 "$total" "$label"
+  if [[ -n $ui_progress_fd ]]; then
+    # Unlink the scratch file before use so interrupts leave nothing behind.
+    if file=$(mktemp "${TMPDIR:-$PREFIX/tmp}/codex-termux-report.XXXXXXXX" 2>/dev/null); then
+      exec {reader}<"$file" {writer}>"$file"
+      unlink -- "$file"
+      ui_size 1
+      local COLUMNS=$ui_width
+      report_tty=1
+    else ui_progress_stop; fi
+  fi
+  if [[ -n $report_tty ]]; then
+    result=$("$@" 2>&"$writer") || status=$?
+    exec {writer}>&-
+    ui_progress_stop
+    cat <&"$reader" >&2
+    exec {reader}<&-
+  elif [[ -z $target ]]; then
+    "$@"
+    return
+  else
+    result=$("$@") || status=$?
+  fi
+  if [[ -n $target ]]; then printf -v "$target" '%s' "$result"
+  elif [[ -n $result ]]; then say "$result"; fi
+  return "$status"
+}
+
+runtime_command() {
+  local operation=$1 rows='' row selection='' id description current previous code line
+  shift
+  case $operation in
+    list) (($# == 0)) || [[ $# == 1 && $1 == --json ]] || usage_error 'list accepts only --json' ;;
+    *)
+      (($# <= 1)) || usage_error 'specify one version or exact runtime ID'
+      if (($#)) && [[ $1 != system && ! $1 =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ && ! $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]{16}$ ]]; then
+        usage_error 'expected X.Y.Z or a runtime ID from manage list'
+      fi
+      [[ $operation == switch ]] || operation=delete ;;
+  esac
+  require_termux
+  resolve_node || die "Node.js is required; run: $PROGRAM setup"
+  get_arch
+  local -a inventory=("$data_dir" "$arch" "$PREFIX/lib/node_modules/@openai/codex/bin/codex.js")
+  if [[ $operation == list ]]; then
+    if (($#)); then runtime inventory "${inventory[@]}" json
+    else
+      [[ -z $codex_bin ]] || note 'An explicit Codex override takes precedence over this selection.'
+      maintenance_runtime '' 1 'Reading installed runtimes' inventory "${inventory[@]}" text
+    fi
+    return
+  fi
+  [[ -z $codex_bin ]] || die 'an explicit Codex override is active; manage that installation separately'
+  if (($# == 0)); then
+    [[ -t 0 && -t 1 && -t 2 && ${TERM:-dumb} != dumb ]] && type -P fzf >/dev/null ||
+      die "the picker requires fzf and a terminal; use '$PROGRAM manage list' and pass the runtime ID"
+  fi
+  maintenance_runtime rows 1 'Checking installed runtimes' inventory "${inventory[@]}" "$operation" "$@"
+  [[ -n $rows ]] || die "no eligible runtime to $operation; see '$PROGRAM manage list'"
+  if (($#)); then
+    row=$rows
+  else
+    # Selection must be one complete original row, including its state
+    # snapshot. Neither shell commands nor preview hooks come from metadata.
+    selection=$(FZF_DEFAULT_OPTS='' FZF_DEFAULT_OPTS_FILE='' fzf --no-multi --no-sort \
+      --delimiter=$'\t' --with-nth=1,2 --prompt="Codex $operation > " --height='~70%' --layout=reverse <<<"$rows") || {
+      code=$?
+      if ((code == 1 || code == 130)); then note 'unchanged'; return 0; fi
+      die "fzf failed; use '$PROGRAM manage list' and pass the runtime ID"
+    }
+    row=''
+    while IFS= read -r line; do
+      if [[ $selection == "$line" ]]; then row=$line; break; fi
+    done <<<"$rows"
+    [[ -n $row ]] || die 'invalid picker response; no runtime changed'
+  fi
+  IFS=$'\t' read -r id description current previous <<<"$row"
+  if [[ $operation == delete ]]; then
+    [[ -t 0 && -t 2 ]] || die 'deleting a runtime requires interactive confirmation'
+    confirm "Permanently delete Codex runtime $id?" || { note 'unchanged'; return 0; }
+    if [[ $id == "$previous" ]]; then
+      confirm "This removes the previous runtime and clears rollback. Delete $id anyway?" ||
+        { note 'unchanged'; return 0; }
+    fi
+  fi
+  maintenance_runtime '' 2 'Validating Codex runtime' "$operation" "${inventory[@]}" "$id" "$current" "$previous"
+}
+
+newer_version() {
+  local -a a b
+  local i
+  stable_version "$1" && stable_version "$2" || return 1
+  IFS=. read -r -a a <<<"$1"; IFS=. read -r -a b <<<"$2"
+  for i in 0 1 2; do
+    if ((10#${a[i]} > 10#${b[i]})); then return 0; fi
+    if ((10#${a[i]} < 10#${b[i]})); then return 1; fi
+  done
+  return 1
+}
+offer_update() {
+  local answer message="Install and activate Codex $1? [Y/n] "
+  if ui_pretty 2; then ui_span 2 warning "$message"; else printf '%s' "$message" >&2; fi
+  IFS= read -r answer || return 1
+  case ${answer,,} in ''|y|yes) return 0 ;; *) return 1 ;; esac
 }
 maintenance() {
   local action=${1:-help} requested=latest yes=0 check=0 json=0 option
@@ -361,6 +490,7 @@ maintenance() {
             ui_field 1 'Automatic updates' "$auto_update"
             ui_field 1 'Check interval' "$update_interval seconds"
             ui_field 1 Color "$color"; ui_field 1 Banner "$banner"; ui_field 1 Output "$output"
+            ui_field 1 Progress "$progress"
             ui_field 1 'Proxy timeout' "$proxy_connect_timeout milliseconds"
             ui_field 1 'Server backend' "$connect_backend"; ui_field 1 'Runit port' "$runit_port"
             ui_field 1 'Authentication notices' "$auth_notice"
@@ -368,7 +498,7 @@ maintenance() {
             return
           fi
           printf 'auto_update=%s\nupdate_interval=%s\ncolor=%s\nbanner=%s\nproxy_connect_timeout=%s\n' "$auto_update" "$update_interval" "$color" "$banner" "$proxy_connect_timeout"
-          printf 'output=%s\n' "$output"
+          printf 'output=%s\nprogress=%s\n' "$output" "$progress"
           printf 'connect_backend=%s\nrunit_port=%s\n' "$connect_backend" "$runit_port"
           printf 'auth_notice=%s\n' "$auth_notice"
           say '# Overrides: paths and additional hosts are omitted from this summary.' ;;
@@ -382,10 +512,13 @@ maintenance() {
       (($# == 0)) || [[ $# == 1 && $1 == --json ]] || usage_error 'auth-check accepts only --json'
       require_termux
       resolve_node || die "Node.js is required; run: $PROGRAM setup"
-      runtime auth-check "$auth_log" "${1:+json}"; return ;;
+      if (($#)); then runtime auth-check "$auth_log" json
+      else maintenance_runtime '' 1 'Checking saved auth evidence' auth-check "$auth_log" ''; fi
+      return ;;
     server) manage_server "$@"; return ;;
     self-update|uninstall)
       package_tool "$action" "$@"; return ;;
+    list|switch|delete|remove|rm) runtime_command "$action" "$@"; return ;;
     update|rollback) ;;
     *) usage_error 'unknown manage command' ;;
   esac
@@ -406,41 +539,65 @@ maintenance() {
     (( ! check && ! json )) && [[ $requested == latest ]] || usage_error 'rollback accepts only --yes'
   else
     (( ! json || check )) || usage_error '--json requires --check'
-    (( ! check || ! yes )) && { (( ! check )) || [[ $requested == latest ]]; } || usage_error '--check cannot install or pin a version'
+    (( ! check || ! yes )) && { (( ! check )) || [[ $requested == latest ]]; } || usage_error '--check cannot be combined with --yes or --version'
   fi
   require_termux
   [[ -z $codex_bin ]] || die 'an explicit Codex override is active; manage that installation separately'
   resolve_node || die "Node.js is required; run: $PROGRAM setup"
   get_arch
-  if ((check)); then
-    if resolve_codex; then probe_version || installed_version=''; fi
-    local latest
-    if ((json)); then runtime check-update "$cache_dir" "$arch" json "$installed_version"
-    else
-      latest=$(runtime check-update "$cache_dir" "$arch" text "$installed_version")
+  if [[ $action == rollback ]]; then
+    ((yes)) || confirm 'Validate and switch to the previous runtime?' || { note 'unchanged'; return 0; }
+    maintenance_runtime '' 2 'Validating previous runtime' rollback "$data_dir" "$PREFIX/lib/node_modules/@openai/codex/bin/codex.js" "$arch"
+    return
+  fi
+
+  local npm_bin latest
+  local -a expected=()
+  if resolve_codex; then
+    ((json)) || ui_progress_start 1 1 'Checking installed Codex'
+    probe_version || installed_version=''
+    ui_progress_stop
+  fi
+  if ((json)); then runtime check-update "$cache_dir" "$arch" json "$installed_version"; return; fi
+  if [[ $requested == latest ]]; then
+    maintenance_runtime latest 1 'Checking the npm registry' check-update "$cache_dir" "$arch" text "$installed_version"
+    stable_version "$latest" || die 'invalid registry version'
+    if ((check)); then
       if ui_pretty 1; then
         report 'Codex runtime update'
         ui_field 1 Installed "${installed_version:-unknown}"; ui_field 1 Latest "$latest"
       else say "Installed: ${installed_version:-unknown} | Latest: $latest"; fi
-      if [[ $installed_version == "$latest" ]]; then human success 'Codex is up to date.'
-      else human info "To install: $PROGRAM manage update"; fi
     fi
+    if [[ -n $installed_version ]]; then
+      if ! newer_version "$latest" "$installed_version"; then
+        human success "Codex $installed_version is up to date."
+        return
+      fi
+      expected=("$selected_runtime")
+      if ((check)); then
+        if [[ ! -t 0 || ! -t 1 || ! -t 2 ]]; then human info "To install: $PROGRAM manage update"; return; fi
+        offer_update "$latest" || { note 'unchanged'; return 0; }
+        yes=1
+      elif [[ $original_action == manage ]]; then
+        # Only an explicit, unpinned manage update authorizes a newer version.
+        yes=1
+      fi
+    elif ((check)); then
+      human info "No verified installed version. Run: $PROGRAM setup"
+      return
+    elif [[ $original_action == manage ]] && (( ! yes )); then
+      die "cannot verify the installed version; use '$PROGRAM setup' to install or repair Codex"
+    fi
+    requested=$latest
+  elif [[ $installed_version == "$requested" ]]; then
+    human success "Codex $requested is already active."
     return
   fi
-  if [[ $action == rollback ]]; then
-    ((yes)) || confirm 'Validate and switch to the previous runtime?' || { note 'unchanged'; return 0; }
-    runtime rollback "$data_dir" "$PREFIX/lib/node_modules/@openai/codex/bin/codex.js"
-    return
-  fi
-  local npm_bin
-  npm_bin=$(type -P npm || true); [[ -n $npm_bin ]] || die "npm is required; run: $PROGRAM setup"
-  if [[ $requested == latest ]]; then
-    requested=$(runtime check-update "$cache_dir" "$arch" text '')
-  fi
-  if resolve_codex && probe_version && [[ $installed_version == "$requested" ]]; then human success "Codex $requested is already active."; return; fi
   ((yes)) || confirm "Install and validate Codex $requested in a separate runtime?" || { note 'unchanged'; return 0; }
-  note "staging Codex $requested; the current runtime stays available"
-  runtime install "$data_dir" "$arch" "$requested" "$npm_bin"
+  npm_bin=$(type -P npm || true)
+  [[ -n $npm_bin || ${#expected[@]} != 0 ]] || die "npm is required; run: $PROGRAM setup"
+  note "preparing Codex $requested; the current runtime stays available"
+  maintenance_runtime '' 4 'Checking Codex packages' install "$data_dir" "$arch" "$requested" "$npm_bin" "${expected[@]}"
 }
 # Server management never uses update discovery or the foreground proxy.
 server_usage() {
@@ -590,7 +747,7 @@ runit_server() {
     check)
       service_command check "$sv_bin" status "$service" || return $?
       resolve_node || die 'Node.js is required for the authenticated connection check'
-      runtime runit-check "$HOME/.local/share/codex-remote" "$runit_port" ;;
+      maintenance_runtime '' 1 'Checking server connection' runit-check "$HOME/.local/share/codex-remote" "$runit_port" ;;
     start|stop|restart) service_command "$operation" "$sv_bin" -w "$wait_seconds" "$operation" "$service" ;;
     enable|disable)
       if [[ $operation == enable ]]; then
@@ -633,7 +790,9 @@ service_command() {
 # The legacy supervisor owns its proxy independently; connecting keeps the
 # existing foreground wait loop.
 server_operation() {
-  runtime server "$1" "$data_dir" "$(readlink -f -- "${BASH_SOURCE[0]}")" "$installed_version" "$2" "$3" \
+  local -a invoke=(runtime)
+  [[ $1 == connect ]] || invoke=(maintenance_runtime '' 1 "Managed server $1")
+  "${invoke[@]}" server "$1" "$data_dir" "$(readlink -f -- "${BASH_SOURCE[0]}")" "$installed_version" "$2" "$3" \
     "$proxy_allow" "$proxy_connect_timeout" "$ca_bundle" "${codex_command[@]}"
 }
 managed_server() {
@@ -699,6 +858,7 @@ connect_server() {
   done
   require_runtime
   probe_version || die 'selected runtime validation failed; use run --no-daemon'
+  prepare_tui "$@"
   local CODEX_TERMUX_SERVER_TOKEN
   if [[ $backend == runit ]]; then
     [[ $auth == chatgpt ]] || usage_error 'runit connections require connect --chatgpt'
@@ -728,6 +888,7 @@ connect_server() {
   return "$status"
 }
 package_tool() {
+  local -x CODEX_TERMUX_PROGRESS=$progress
   local operation=$1 helper own folder arg force_remote=1 explicit_color=0 explicit_output=0
   shift
   for arg in "$@"; do
@@ -774,7 +935,9 @@ setup() {
     [[ -f $codex_bin && -x $codex_bin ]] || die 'the explicit Codex override is invalid; no packages changed'
     [[ -z $requested ]] || die '--version cannot replace an explicit Codex override'
     resolve_node || die 'Node.js is required with an override; install it explicitly or remove the override'
-    resolve_codex && probe_version || die 'the explicit Codex override failed its version check; no packages changed'
+    ui_progress_start 1 1 'Validating Codex override'
+    resolve_codex && probe_version || { ui_progress_stop; die 'the explicit Codex override failed its version check; no packages changed'; }
+    ui_progress_stop
     find_ca_bundle || die 'a working CA bundle is required; no packages changed'
     human success "Override validated: Codex $installed_version. Nothing installed."; return
   fi
@@ -796,14 +959,19 @@ setup() {
   resolve_node || die 'Node.js is still unavailable'
   find_ca_bundle || die 'the CA bundle is still unavailable'
   npm_bin=$(type -P npm || true); [[ -n $npm_bin ]] || die 'npm is still unavailable'
+  ui_progress_start 1 1 'Validating installed Codex'
   if [[ -z $requested ]] && resolve_codex && probe_version; then
+    ui_progress_stop
     human success "Setup checked: Codex $installed_version is working. Nothing reinstalled."
   else
+    ui_progress_stop
     local -a args=(update)
     [[ -z $requested ]] || args+=(--version "$requested")
     (( ! yes )) || args+=(--yes)
     maintenance "${args[@]}"
-    resolve_codex && probe_version || die 'setup did not produce a working Codex runtime'
+    ui_progress_start 1 1 'Checking activated Codex'
+    resolve_codex && probe_version || { ui_progress_stop; die 'setup did not produce a working Codex runtime'; }
+    ui_progress_stop
     human success "Setup checked: Codex $installed_version is working."
   fi
   human info "Next: $PROGRAM test, then $PROGRAM login, then $PROGRAM chatgpt"
@@ -812,6 +980,7 @@ setup() {
 cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
+  ui_progress_stop
   if [[ -n $proxy_pid ]]; then
     kill "$proxy_pid" 2>/dev/null || true
     wait "$proxy_pid" 2>/dev/null || true
@@ -854,17 +1023,57 @@ start_proxy() {
   proxy_url=http://127.0.0.1:$port
   trace 'private CONNECT proxy ready'
 }
+# The Linux-musl 0.180.0 TUI opens log/tui with openat2, fatal under
+# Android app seccomp. A non-directory log root lets the optional worker
+# exit before that call. Keep this separate from auto-update eligibility.
+prepare_tui() {
+  [[ -t 0 && -t 1 ]] || return 0
+  local arg value explicit_log=0 subcommand='' version=$installed_version
+  while (($#)); do
+    arg=$1; shift
+    value=''
+    case $arg in
+      --) break ;;
+      -c|--config) (($#)) || return 0; value=$1; shift ;;
+      --config=*) value=${arg#--config=} ;;
+      -c?*) value=${arg#-c}; value=${value#=} ;;
+      --enable|--disable|--remote|--remote-auth-token-env|--env|-i|--image|-m|--model|--local-provider|-p|--profile|-s|--sandbox|-C|--cd|--add-dir|-a|--ask-for-approval)
+        (($#)) || return 0; shift ;;
+      --enable=*|--disable=*|--remote=*|--remote-auth-token-env=*|--env=*|--image=*|--model=*|--local-provider=*|--profile=*|--sandbox=*|--cd=*|--add-dir=*|--ask-for-approval=*|-[impCsa]?*) ;;
+      --strict-config|--cloud|--oss|--approve-for-me|--dangerously-bypass-approvals-and-sandbox|--dangerously-bypass-hook-trust|--worktree|--search|--no-alt-screen|--no-daemon) ;;
+      resume|fork|agents) subcommand=$arg ;;
+      -h|--help|-V|--version) return 0 ;;
+      *) [[ -n $subcommand ]] || return 0 ;;
+    esac
+    if [[ $value =~ ^[[:space:]]*log_dir[[:space:]]*= ]]; then explicit_log=1; fi
+  done
+  if [[ -z $version && $codex_kind == system-npm ]]; then
+    # Only read package metadata. Never execute a launcher to discover a
+    # version on ordinary startup or run npm to search global paths.
+    version=$(NODE_OPTIONS='' NODE_PATH='' "$node_bin" -e '
+      const p = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+      if (p.name === "@openai/codex") process.stdout.write(p.version);
+    ' "${codex_launcher%/bin/codex.js}/package.json" 2>/dev/null) || return 0
+  fi
+  [[ $version == 0.180.0 ]] || return 0
+  if ((explicit_log)); then
+    note 'Explicit log_dir retained. A writable TUI log directory can trigger SIGSYS on Codex 0.180.0.'
+    return 0
+  fi
+  trace 'Codex 0.180.0: disabling optional TUI file logs for Android'
+  tui_args=(-c 'log_dir="/dev/null"')
+}
 run_codex() {
   local auth=$1; shift
   # Termux coreutils env restores SIGINT/QUIT for an asynchronous child.
   # Bash otherwise starts asynchronous commands with those signals ignored.
-  local -a environment=(env --default-signal=INT,QUIT)
+  local -a environment=(env "--default-signal=INT,QUIT")
   [[ $auth != chatgpt ]] || environment+=(-u OPENAI_API_KEY -u CODEX_API_KEY -u CODEX_ACCESS_TOKEN)
   if [[ -n $proxy_url ]]; then
     environment+=("HTTPS_PROXY=$proxy_url" "https_proxy=$proxy_url" 'NO_PROXY=127.0.0.1,localhost' 'no_proxy=127.0.0.1,localhost' "CODEX_CA_CERTIFICATE=$ca_bundle" "SSL_CERT_FILE=$ca_bundle")
   fi
   # Explicit stdin preserves terminal/pipe input for a backgrounded child.
-  "${environment[@]}" "${codex_command[@]}" "$@" <&0 &
+  "${environment[@]}" "${codex_command[@]}" "${tui_args[@]}" "$@" <&0 &
   child_pid=$!
   local status=0
   while :; do
@@ -875,6 +1084,9 @@ run_codex() {
     kill -0 "$child_pid" 2>/dev/null || break
   done
   child_pid=''
+  if ((status == 159)) && [[ -t 0 && -t 1 ]]; then
+    note "Codex exited with status 159 (possible Android SIGSYS). Use '$PROGRAM manage list' and '$PROGRAM manage switch' or '$PROGRAM manage rollback' to select a working runtime."
+  fi
   return "$status"
 }
 auth_session() {
@@ -911,14 +1123,7 @@ consider_update() {
     ((stamp <= now && now - stamp < update_interval)); then
     # Only a fresh cached check can add a version probe to an interactive launch.
     if [[ -z $installed_version ]]; then probe_version || return 0; fi
-    local -a a b
-    IFS=. read -r -a a <<<"$latest"; IFS=. read -r -a b <<<"$installed_version"
-    local i upgrade=0
-    for i in 0 1 2; do
-      if ((10#${a[i]} > 10#${b[i]})); then upgrade=1; break; fi
-      if ((10#${a[i]} < 10#${b[i]})); then break; fi
-    done
-    if ((upgrade)); then
+    if newer_version "$latest" "$installed_version"; then
       note "Codex $latest is available (active $installed_version)."
       if [[ $auto_update == ask ]]; then
         if confirm 'Install the update before starting Codex?'; then
@@ -941,10 +1146,13 @@ consider_update() {
 }
 test_connection() {
   note 'testing Android DNS through native Node.js'
-  runtime dns-test
+  maintenance_runtime '' 1 'Testing Android DNS' dns-test
   command -v curl >/dev/null 2>&1 || die "curl is required; run: $PROGRAM setup"
   local code
-  code=$(curl --proxy "$proxy_url" --noproxy '' --cacert "$ca_bundle" --connect-timeout 10 --max-time 20 --silent --show-error --output /dev/null --write-out '%{http_code}' https://auth.openai.com/) || die 'HTTPS transport test failed'
+  maintenance_report code 1 'Testing proxied HTTPS' curl --proxy "$proxy_url" --noproxy '' \
+    --cacert "$ca_bundle" --connect-timeout 10 --max-time 20 --silent --show-error \
+    --output /dev/null --write-out '%{http_code}' https://auth.openai.com/ ||
+    die 'HTTPS transport test failed'
   [[ $code =~ ^[1-5][0-9][0-9]$ ]] || die 'no HTTP response'
   human success "HTTPS transport reachable: HTTP $code (not proof of successful login)."
   run_codex normal doctor --summary
@@ -1016,8 +1224,12 @@ main() {
   find_ca_bundle || die "Termux's CA bundle is missing; run: $PROGRAM setup"
   if [[ $action == run || $action == chatgpt ]]; then
     consider_update "$@"
-    if [[ $auth_notice == auto ]] && interactive_launch "$@"; then auth_monitor_log=$auth_log; fi
   fi
+  case $action in
+    run|chatgpt|resume|fork|agents|-*) prepare_tui "$@" ;;
+  esac
+  if [[ ( $action == run || $action == chatgpt ) && $auth_notice == auto && ${#tui_args[@]} == 0 ]] &&
+      interactive_launch "$@"; then auth_monitor_log=$auth_log; fi
   start_proxy
   case $action in
     run) auth_session normal "$@" ;;
@@ -1033,4 +1245,5 @@ main() {
     *) run_codex normal "$@" ;;
   esac
 }
+trap ui_progress_stop EXIT
 main "$@"

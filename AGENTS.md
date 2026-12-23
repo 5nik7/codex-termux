@@ -18,8 +18,13 @@ This standalone wrapper is separate from the dots CLI and its Go roadmap.
 - Pin both npm packages to the same exact release; validate before activation.
   Preserve the selected and previous runtime on failure. Do not overwrite the
   existing global npm installation or silently delete old runtimes.
-- Setup/update installation requires confirmation or the caller's explicit
-  `--yes`. Cached checks never authorize installation.
+- A direct, unpinned `manage update` authorizes a newer stable Codex release,
+  including in scripts. Interactive `manage update --check` offers it with
+  [Y/n]. Redirected and JSON checks only report. Setup, pinned versions and
+  rollback require confirmation or `--yes`. Cached checks never authorize installation.
+- Keep runtime selection and deletion under the update lock. Protect the
+  selected, system and running copies. Require separate confirmation before
+  clearing a previous selection. Never restart a server on a runtime change.
 - `manage update`/`rollback` manage npm runtimes. `manage self-update`/`uninstall`
   manage the wrapper package. Keep these separate and preserve CLI passthrough.
 - Package tools must work without Node/npm/Python and when piped into Bash.
@@ -30,8 +35,9 @@ This standalone wrapper is separate from the dots CLI and its Go roadmap.
   locks; preserve pending recovery state rather than guessing it is stale.
 - Uninstall only owned public entries. Preserve credentials/config, npm runtimes,
   shell startup, package snapshots, and old payloads; no implicit purge.
-- Configuration is literal data, never sourced/evaluated. Completion must stay
-  static, local, and free of Codex/network execution.
+- Configuration is literal data, never sourced/evaluated. Completion uses
+  static grammar except for local runtime IDs and status markers. Optional
+  fzf selection inserts only. Never execute Codex, Node or network checks on Tab.
 - Only test in owned roots. Tests may use fake credentials, never real accounts.
   Do not install packages globally or rewrite shell startup while verifying.
 - Verify foreground streams, Ctrl+C continuation, TERM cleanup, failed update

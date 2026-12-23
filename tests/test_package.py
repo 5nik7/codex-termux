@@ -414,6 +414,34 @@ shutil.copyfile(Path({str(assets)!r})/url.rsplit('/',1)[1],destination)
         self.assertEqual(result.returncode, 1); self.assertIn('checksum mismatch', result.stderr)
         self.assertEqual(list(self.prefix.iterdir()), [])
 
+    def test_package_progress_clears_before_download_errors_and_preserves_exit(self):
+        curl = self.commands / 'curl'
+        curl.write_text('#!' + BASH + '\nsleep .8\nprintf "download failed\\n" >&2\nexit 28\n')
+        curl.chmod(0o755)
+        for flags, active in [(('--check',), True), (('--dry-run',), False),
+                              (('--output', 'raw'), False)]:
+            with self.subTest(flags=flags):
+                master, slave = pty.openpty()
+                try:
+                    result = subprocess.run([BASH, str(ROOT / 'install.sh'), '--remote', *flags],
+                        env=self.env, stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, timeout=6)
+                    self.assertEqual(result.returncode, 28)
+                    output = b''
+                    while select.select([master], [], [], .1)[0]:
+                        output += os.read(master, 65536)
+                    self.assertEqual(b'Checking wrapper release' in output, active, output)
+                    self.assertTrue(output.endswith(b'download failed\r\n'), output)
+                    if active:
+                        self.assertIn(b'\x1b[J\x1b8download failed', output)
+                    else:
+                        self.assertNotIn(b'\x1b', output)
+                finally:
+                    os.close(master)
+                    os.close(slave)
+        self.assertFalse((self.home / 'forbidden').exists())
+        self.assertEqual(list(self.prefix.iterdir()), [])
+        self.assertEqual(list(self.temp.iterdir()), [])
+
     def test_installed_wrapper_delegates_uninstall_without_node(self):
         self.install(); before = snapshot(self.prefix)
         result = subprocess.run([BASH, str(self.prefix / 'bin/codex-termux'), 'manage', 'uninstall', '--dry-run'], env=self.env, capture_output=True, text=True, timeout=5)
@@ -487,6 +515,9 @@ shutil.copyfile(Path({str(assets)!r})/url.rsplit('/',1)[1],destination)
 
     def test_piped_script_uses_controlling_terminal_for_decline_and_accept(self):
         self.install()
+        tool = self.commands / 'makewhatis'
+        tool.write_text('#!' + BASH + '\nsleep .8\n')
+        tool.chmod(0o755)
         for answer in [b'n\n', b'y\n']:
             reader, writer = os.pipe()
             pid, master = pty.fork()
@@ -497,7 +528,7 @@ shutil.copyfile(Path({str(assets)!r})/url.rsplit('/',1)[1],destination)
             transcript = b''
             try:
                 with os.fdopen(writer, 'wb') as out: out.write((ROOT / 'uninstall.sh').read_bytes())
-                deadline = time.monotonic() + 5; replied = False
+                deadline = time.monotonic() + 10; replied = False
                 while time.monotonic() < deadline:
                     if select.select([master], [], [], .1)[0]:
                         try: chunk = os.read(master, 65536)
@@ -507,6 +538,13 @@ shutil.copyfile(Path({str(assets)!r})/url.rsplit('/',1)[1],destination)
                         if b'[y/N]' in transcript and not replied: os.write(master, answer); replied = True
                 self.assertTrue(replied, transcript)
                 _, status = os.waitpid(pid, 0); self.assertEqual(os.waitstatus_to_exitcode(status), 0, transcript)
+                before, after = transcript.split(b'[y/N]', 1)
+                self.assertNotIn(b'\x1b[9999B', before)
+                if answer == b'y\n':
+                    self.assertIn(b'Refreshing manual index', after)
+                    self.assertLess(after.rindex(b'\x1b[J\x1b8'), after.index(b'[Done]'))
+                else:
+                    self.assertNotIn(b'\x1b[9999B', after)
                 self.assertEqual((self.prefix / LINKS[0]).is_symlink(), answer == b'n\n')
             finally:
                 try: os.kill(pid, signal.SIGKILL)

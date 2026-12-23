@@ -1,5 +1,113 @@
 # Validation: codex-termux
 
+## 0.5.0 release verification — 2026-12-23 UTC
+
+`python3 -B tools/verify.py` passed all 159 tests on the 0.5.0 candidate.
+The completion audit covered 42 contexts and 160 queries. The 26 runtime
+tests passed again under umask 077. Generated artifacts, package checksums,
+96 local documentation targets and whitespace checks passed. The local
+host lacked groff. The separate Ubuntu workflow checks groff rendering.
+
+On Android 15 ARM64, the 0.5.0 wrapper passed the isolated native PTY
+checks below for Codex 0.180.0 and the 0.179.0 control. All four cases
+reached the composer and exited 0 without an observed `openat2` or SIGSYS.
+The separate native 0.180.0 server check passed authenticated initialization,
+shell hangup, proxy survival, client argument handling and shutdown. These
+checks used disposable homes and fake credentials. The live selection was
+unchanged.
+
+An isolated Termux prefix upgraded through the 0.4.5 self-update command
+to the 0.5.0 candidate. Dry-run preserved the original pointer. Installation
+retained the old payload and matched the wrapper, both completion files and
+manual byte for byte. Native mandoc rendered the manual without warnings.
+
+Zsh with Dots fzf-tab passed group switching, literal option and runtime ID
+insertion, deletion aliases and cancellation at 40, 80 and 120 columns.
+The isolated mixed-menu check used `prefix-needed no` so Zsh offered
+options before a leading dash. No shell configuration was changed.
+
+## Runtime and Android development checks — 2026-12-23 UTC
+
+`python3 -B tools/verify.py` passed all 159 tests on the rebuilt checkout
+(26 runtime, 35 wrapper, 7 management, 22 server, 14 runit, 18 presentation,
+33 package and 4 release). The final build check, 11-payload manifest,
+archive parity, 96 local documentation targets and `git diff --check`
+passed. These earlier checks used the development build labeled 0.4.5.
+
+### Native Android 15, ARM64 Termux
+
+The failing 0.180.0 client painted its header before the `tui-logs` thread
+attempted `openat2` on the `tui` directory. A private syscall trace showed
+`SIGSYS`, `SYS_SECCOMP` and exit 159. Version probes succeeded. The timing
+matches the [upstream TUI logging change](https://github.com/openai/codex/pull/68619)
+and [0.180.0 file logger](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/tui/src/session_logs/files.rs#L41-L52).
+The temporary `log_dir` override prevents this worker from opening a real log
+directory. The scope and diagnostic limitations are in the
+[startup guide](README.md#codex-01800-on-android).
+
+The opt-in native check uses a temporary home and selection, fake credentials,
+a PTY and `strace`. It waits six seconds after the composer appears and sends
+Ctrl+C to exit. No prompt or model request is submitted. Each case below
+reached the composer, made no observed `openat2` call, received no SIGSYS
+and exited 0.
+
+| Client | Cases |
+| --- | --- |
+| 0.180.0 | `connect --chatgpt` against a private authenticated app server, `run --no-daemon`, `chatgpt` |
+| 0.179.0 control | `connect --chatgpt` against a private authenticated app server |
+
+Two additional runs of the same PTY harness with `connect --chatgpt resume --last`
+and `connect --chatgpt fork --last` on 0.180.0 reached the composer and
+exited 0 without `openat2` or SIGSYS. Both used empty test homes. This
+checks startup only and does not establish recovery of a real saved session.
+
+Reproduce with absolute paths to the paired npm runtime roots.
+
+```bash
+python3 -B tools/native_tui_smoke.py --runtime "$RUNTIME_0180" --local
+python3 -B tools/native_tui_smoke.py --runtime "$RUNTIME_0179"
+python3 -B tools/native_server_smoke.py --runtime "$RUNTIME_0180"
+```
+
+The separate native managed-server check passed detached shell hangup,
+authenticated initialization, disconnect, proxy survival, argument parsing
+and safe shutdown. A temporary copy of the installed 0.180.0 package pair
+also passed inventory, switching by exact ID, version probing and rollback to
+system npm, with both copies distinguished. The live selection file stayed
+byte-identical. No existing service, shell startup, credentials, configuration
+or installed wrapper was changed.
+
+### Wrapper and release safeguards
+
+- Offline tests use mock registry responses, npm fixtures, private roots,
+  loopback services and fake credentials. They cover duplicate ambiguity,
+  invalid package pairs, locked and interrupted operations, server references,
+  a live executable and a remaining helper after the main path changes.
+  A previous selection needs its own confirmation before deletion clears it.
+- Direct unpinned updates authorize a newer stable release. Interactive
+  checks offer [Y/n]. Scripts needing a report should use `--check --json`.
+  Retain `--yes`, explicit version pins, rollback, cached default-No prompts,
+  setup and independent wrapper self-update for their existing workflows.
+  No published commands were retired. Top-level `delete` still goes to Codex.
+  Separate checks redirected stdin, stdout and stderr individually. Each
+  prevented an install. Both Enter and explicit Yes reused the previous
+  installed copy without running npm.
+- Bash 5.3 and Zsh 5.9 exercised actual Tab selection and cancellation.
+  The completion audit covered 42 contexts and 160 queries. The separate
+  Dots fzf-tab checks covered all runtime aliases and cancellation at 40,
+  80 and 120 columns, including exact insertion. Single-candidate selection
+  and cancellation also passed. Only Bash and Zsh ship with this wrapper.
+- Private tmux resizing from 40 to 80 to 120 and back to 40 columns kept
+  live progress in the bottom two rows, retained prior output and left the
+  final result clean. PTYs covered delayed rendering, monochrome, ASCII,
+  cleanup before diagnostics, Ctrl+C, TERM, raw and redirected output.
+  Delayed DNS and curl fixtures exercised a successful handoff to Doctor
+  and an HTTP transport error. Both left the terminal and temporary root clean.
+- Termux `mandoc -Tutf8 -Wwarning` rendered the generated manual cleanly.
+  ShellCheck at warning level passed for the generated wrapper and both
+  package scripts. Local groff was unavailable. Hosted Linux CI, real-account
+  login, model responses and a live service restart were outside these checks.
+
 ## 0.4.5 release verification — 2026-12-01 UTC
 
 `python3 -B tools/verify.py` passed all 138 tests (18 runtime, 35 wrapper,

@@ -10,9 +10,9 @@ repository skill and guide in source archives while keeping the installed
 payload allowlist at 11 entries. Preserve historical evidence and record a new
 validation result after changes; prior passing evidence is not a new run.
 
-## Current release: 0.4.5
+## Current release: 0.5.0
 
-Read the [release notes](docs/releases/v0.4.5.md) and
+Read the [release notes](docs/releases/v0.5.0.md) and
 [current validation](VALIDATION.md). Verify the standard Zsh completion route
 and the opt-in Dots fzf-tab menu, including literal insertion after group
 switching, before packaging.
@@ -24,17 +24,17 @@ python3 tools/build.py
 python3 tools/build.py --check
 python3 -B tools/verify.py
 git diff --check
-python3 -B tools/release.py --tag v0.4.5
+python3 -B tools/release.py --tag v0.5.0
 ```
 
-The builder creates 15 assets in a new `dist/v0.4.5` directory. If it exists,
+The builder creates 15 assets in a new `dist/v0.5.0` directory. If it exists,
 choose a fresh output directory; never overwrite a published version. Verify
 `SHA256SUMS` (11 package payloads) and `RELEASE-SHA256SUMS` (14 entries including
 source archives and the smaller manifest) from the asset directory.
 
 Commit and push the release branch with an explicit source:destination refspec,
 open a PR, and merge only after verification passes. Tag the merged commit
-`v0.4.5` and push that specific tag. The tag workflow verifies the source and
+`v0.5.0` and push that specific tag. The tag workflow verifies the source and
 creates a draft; inspect its notes and all 15 assets, then publish as the latest
 stable release when authorized. Verify public downloads and the installer check
 and dry-run in owned temporary roots. Publication does not install locally.

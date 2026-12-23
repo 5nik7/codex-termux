@@ -14,16 +14,23 @@ const display = {
   output: process.env.CODEX_TERMUX_UI_OUTPUT || 'auto',
   color: process.env.CODEX_TERMUX_UI_COLOR || 'auto',
   columns: Number(process.env.CODEX_TERMUX_UI_COLUMNS || process.stdout.columns || 80),
+  tty: process.env.CODEX_TERMUX_UI_TTY === '1',
+  progress: process.env.CODEX_TERMUX_UI_PROGRESS_FD,
 };
-for (const key of ['CODEX_TERMUX_UI_OUTPUT', 'CODEX_TERMUX_UI_COLOR', 'CODEX_TERMUX_UI_COLUMNS']) delete process.env[key];
+for (const key of Object.keys(process.env)) if (key.startsWith('CODEX_TERMUX_UI_')) delete process.env[key];
+function progress(step, total, label) {
+  if (!/^[1-9]\d{0,6}$/.test(display.progress) || Number(display.progress) < 3) return;
+  try { fs.writeSync(Number(display.progress), `${step}\t${total}\t${label}\n`); }
+  catch (_) { /* A closed progress pipe must not change an operation's result. */ }
+}
 const uiRoles = { brand:'1;36', info:'1;36', heading:'1;35', success:'1;32', command:'1;32', warning:'1;33', option:'1;33', error:'1;31', muted:'2', value:'37' };
 const uiStream = fd => fd === 2 ? process.stderr : process.stdout;
 const uiPretty = (fd = 1) => display.output === 'pretty' ||
-  (display.output === 'auto' && !!uiStream(fd).isTTY && process.env.TERM !== 'dumb' && !!process.env.TERM);
+  (display.output === 'auto' && (display.tty || !!uiStream(fd).isTTY) && process.env.TERM !== 'dumb' && !!process.env.TERM);
 const uiEscape = text => String(text).replace(/[\x00-\x1f\x7f-\x9f]/g, c => '\\x'+c.charCodeAt(0).toString(16).padStart(2,'0'));
 function uiSpan(fd, role, text) {
   const colored = display.output !== 'raw' && (display.color === 'always' ||
-    (display.color === 'auto' && uiStream(fd).isTTY && !Object.hasOwn(process.env,'NO_COLOR') && process.env.TERM && process.env.TERM !== 'dumb'));
+    (display.color === 'auto' && (display.tty || uiStream(fd).isTTY) && !Object.hasOwn(process.env,'NO_COLOR') && process.env.TERM && process.env.TERM !== 'dumb'));
   return colored ? `\x1b[${uiRoles[role] || uiRoles.value}m${text}\x1b[0m` : text;
 }
 function uiField(fd, label, value, role = 'value') {
@@ -44,6 +51,7 @@ function humanLine(message, role = 'info', fd = 1, raw = message) {
 const REGISTRY = 'https://registry.npmjs.org';
 const VERSION = /^(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})$/;
 const RUNTIME = /^v\d+\.\d+\.\d+-[a-f0-9]{16}$/;
+const idVersion = id => id.slice(1, id.indexOf('-'));
 const MAX_JSON = 1024 * 1024;
 const checkLocks = new Set();
 function fail(message) { throw new Error(message); }
@@ -57,6 +65,9 @@ function newer(a, b) {
 function privateDir(dir) {
   if (!path.isAbsolute(dir)) fail('managed directories must be absolute paths');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  checkPrivateDir(dir);
+}
+function checkPrivateDir(dir) {
   const stat = fs.lstatSync(dir);
   if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) ||
       (process.getuid && stat.uid !== process.getuid())) {
@@ -173,7 +184,9 @@ function printAuthAdvice(server) {
 }
 function selection(data) {
   try {
-    const text = readRegular(path.join(data, 'selection'));
+    const file = path.join(data, 'selection');
+    checkOwned(file, false);
+    const text = readRegular(file);
     const m = /^1\n(system|v\d+\.\d+\.\d+-[a-f0-9]{16})\n(-|system|v\d+\.\d+\.\d+-[a-f0-9]{16})\n$/.exec(text);
     if (!m) fail('invalid managed selection; refusing to guess a runtime');
     return { current: m[1], previous: m[2] };
@@ -220,19 +233,22 @@ function getJSON(url, timeout = 12000) {
     req.on('error', error => finish(new Error(`registry HTTPS request failed${/^[A-Z0-9_]+$/.test(error.code || '') ? ' (' + error.code + ')' : ''}`)));
   });
 }
+function packageMeta(version, arch) {
+  if (!['arm64', 'x64'].includes(arch)) fail('only native ARM64 and x64 are supported');
+  return { version: stable(version), arch, native: `@openai/codex-linux-${arch}`, alias: `npm:@openai/codex@${version}-linux-${arch}` };
+}
 async function metadata(version, arch, fetch = getJSON) {
   if (!['arm64', 'x64'].includes(arch)) fail('only native ARM64 and x64 are supported');
   if (version !== 'latest') stable(version);
   const item = await fetch(`${REGISTRY}/@openai%2Fcodex/${version}`);
   stable(item.version || '');
   if (version !== 'latest' && item.version !== version) fail('registry version mismatch');
-  const native = `@openai/codex-linux-${arch}`;
-  const expected = `npm:@openai/codex@${item.version}-linux-${arch}`;
-  if (item.name !== '@openai/codex' || item.optionalDependencies?.[native] !== expected ||
+  const meta = packageMeta(item.version, arch);
+  if (item.name !== '@openai/codex' || item.optionalDependencies?.[meta.native] !== meta.alias ||
       item.bin?.codex !== 'bin/codex.js' || Object.keys(item.dependencies || {}).length) {
     fail('upstream package layout changed; keep the working runtime and review the wrapper');
   }
-  return { version: item.version, native, alias: expected, arch };
+  return meta;
 }
 async function checkUpdate(cache, arch, fetch = getJSON) {
   privateDir(cache);
@@ -251,7 +267,7 @@ async function checkUpdate(cache, arch, fetch = getJSON) {
 function cleanEnv(home) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (/^(OPENAI_API_KEY|CODEX_API_KEY|CODEX_ACCESS_TOKEN|NODE_OPTIONS|NODE_PATH|NPM_TOKEN|NODE_AUTH_TOKEN|npm_config_.*|NPM_CONFIG_.*)$/.test(key)) delete env[key];
+    if (/^(OPENAI_API_KEY|CODEX_API_KEY|CODEX_ACCESS_TOKEN|CODEX_TERMUX_SERVER_TOKEN|CODEX_TERMUX_UI_.*|NODE_OPTIONS|NODE_PATH|NPM_TOKEN|NODE_AUTH_TOKEN|npm_config_.*|NPM_CONFIG_.*)$/.test(key)) delete env[key];
   }
   return { ...env, HOME: home, XDG_CONFIG_HOME: path.join(home, 'config'),
     XDG_CACHE_HOME: path.join(home, 'cache'), XDG_DATA_HOME: path.join(home, 'data'),
@@ -267,22 +283,210 @@ function probe(launcher, node, env, expected, run = cp.spawnSync) {
   if (child.error || child.status !== 0 || !m || (expected && m[1] !== expected)) fail('Codex version smoke test failed; active runtime was not changed');
   return m[1];
 }
+function checkOwned(file, directory) {
+  const st = fs.lstatSync(file);
+  if (!(directory ? st.isDirectory() : st.isFile()) || st.uid !== process.getuid() || (st.mode & 0o022)) {
+    fail('unsafe runtime owner, permissions or file type');
+  }
+}
+// Check each component before opening a file. O_NOFOLLOW guards only the leaf.
+function packageFile(root, relative) {
+  const parts = relative.split('/');
+  let file = root;
+  for (const [index, part] of parts.entries()) {
+    file = path.join(file, part);
+    checkOwned(file, index < parts.length - 1);
+  }
+  return file;
+}
+function nativeBinary(root, arch) {
+  const triple = arch === 'arm64' ? 'aarch64' : 'x86_64';
+  return packageFile(root, `node_modules/@openai/codex-linux-${arch}/vendor/${triple}-unknown-linux-musl/bin/codex`);
+}
 function validatePackage(root, meta) {
-  const base = path.join(root, 'node_modules', '@openai');
-  const launcher = JSON.parse(readRegular(path.join(base, 'codex', 'package.json'), MAX_JSON));
-  const native = JSON.parse(readRegular(path.join(base, `codex-linux-${meta.arch}`, 'package.json'), MAX_JSON));
+  const launcher = JSON.parse(readRegular(packageFile(root, 'node_modules/@openai/codex/package.json'), MAX_JSON));
+  const native = JSON.parse(readRegular(packageFile(root, `node_modules/@openai/codex-linux-${meta.arch}/package.json`), MAX_JSON));
   if (launcher.version !== meta.version || launcher.name !== '@openai/codex' ||
+      launcher.bin?.codex !== 'bin/codex.js' ||
       launcher.optionalDependencies?.[meta.native] !== meta.alias ||
       native.version !== `${meta.version}-linux-${meta.arch}` || native.name !== '@openai/codex') {
     fail('installed launcher/native package identity mismatch');
   }
-  return path.join(base, 'codex', 'bin', 'codex.js');
+  fs.accessSync(nativeBinary(root, meta.arch), fs.constants.X_OK);
+  return packageFile(root, 'node_modules/@openai/codex/bin/codex.js');
+}
+function installedRuntime(data, id, arch, systemLauncher) {
+  let root, version;
+  if (id === 'system') {
+    if (!systemLauncher || !path.isAbsolute(systemLauncher)) fail('original npm launcher is unavailable; no selection changed');
+    root = path.resolve(path.dirname(systemLauncher), '../../../..');
+    checkOwned(root, true);
+    version = JSON.parse(readRegular(packageFile(root, 'node_modules/@openai/codex/package.json'), MAX_JSON)).version;
+  } else {
+    if (!RUNTIME.test(id)) fail('invalid managed runtime ID');
+    version = idVersion(id);
+    checkPrivateDir(path.join(data, 'runtimes'));
+    root = path.join(data, 'runtimes', id);
+    checkPrivateDir(root);
+    const identity = JSON.parse(readRegular(packageFile(root, 'identity.json')));
+    if (identity.schema_version !== 1 || identity.version !== version || identity.arch !== arch) fail('runtime identity mismatch');
+  }
+  const launcher = validatePackage(root, packageMeta(version, arch));
+  if (id === 'system' && launcher !== path.resolve(systemLauncher)) fail('invalid system npm launcher');
+  return { id, root, version, launcher, binary: nativeBinary(root, arch) };
+}
+function managedIDs(data) {
+  const dir = path.join(data, 'runtimes');
+  if (!entryExists(dir)) return [];
+  checkPrivateDir(dir);
+  return fs.readdirSync(dir).filter(id => RUNTIME.test(id) && VERSION.test(idVersion(id))).sort();
+}
+function executableID(file) {
+  const stat = fs.statSync(file, { bigint: true });
+  return `${stat.dev}:${stat.ino}`;
+}
+// Inspect active launcher paths and visible executable identities only. A
+// supervisor may still be starting, or its recovery state may be incomplete.
+function runtimeUse(data) {
+  const commands = new Set(), running = new Set();
+  const servers = path.join(data, 'servers');
+  if (entryExists(servers)) {
+    checkPrivateDir(servers);
+    for (const name of fs.readdirSync(servers)) {
+      const dir = path.join(servers, name), active = path.join(dir, 'active');
+      checkPrivateDir(dir);
+      if (!entryExists(active)) continue;
+      checkPrivateDir(active);
+      const { command } = JSON.parse(secretFile(path.join(active, 'launch.json')));
+      if (!Array.isArray(command) || !command.length || !command.every(file => typeof file === 'string' && path.isAbsolute(file))) {
+        fail('uncertain server runtime');
+      }
+      for (const file of command) commands.add(fs.realpathSync(file));
+    }
+  }
+  for (const pid of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(pid)) continue;
+    try { running.add(executableID(`/proc/${pid}/exe`)); }
+    catch (e) {
+      // Other Android UIDs are hidden, and short-lived processes may exit.
+      if (e.code === 'ENOENT' || e.code === 'ESRCH') continue;
+      if (e.code !== 'EACCES' && e.code !== 'EPERM') throw e;
+      // A hidden same-user executable could be the candidate. Refuse
+      // deletion if we cannot rule it out, including during the second scan.
+      if (fs.statSync(`/proc/${pid}`, { throwIfNoEntry: false })?.uid === process.getuid()) throw e;
+    }
+  }
+  if (!running.has(executableID('/proc/self/exe'))) fail('unable to check running runtimes');
+  return (item, executables) => running.has(executableID(item.binary)) ||
+    executables.some(id => running.has(id)) || commands.has(fs.realpathSync(item.launcher)) ||
+    commands.has(fs.realpathSync(item.binary));
+}
+function inventory(data, arch, systemLauncher) {
+  if (entryExists(data)) checkPrivateDir(data);
+  const old = selection(data);
+  const ids = new Set(managedIDs(data));
+  if (systemLauncher && entryExists(systemLauncher)) ids.add('system');
+  ids.add(old.current);
+  if (old.previous !== '-') ids.add(old.previous);
+  let inUse;
+  try { inUse = runtimeUse(data); } catch (_) { /* Keep listing, refuse deletion. */ }
+  const runtimes = [...ids].map(id => {
+    let item;
+    try { item = installedRuntime(data, id, arch, systemLauncher); }
+    catch (_) { /* Include invalid and missing entries as protected. */ }
+    const current = id === old.current, previous = id === old.previous;
+    let running = false, usageKnown = false;
+    if (item && inUse) {
+      try {
+        running = inUse(item, id === 'system' ? [] : checkDeleteTree(item.root));
+        usageKnown = true;
+      } catch (_) { /* An unexpected file or disappearing runtime blocks deletion. */ }
+    }
+    const version = item?.version || (id !== 'system' ? idVersion(id) : null);
+    return { id, version, valid: !!item, current, previous, running,
+      protected: id === 'system' || current || running || !usageKnown };
+  });
+  return { schema_version: 1, current: old.current, previous: old.previous === '-' ? null : old.previous, runtimes };
+}
+function runtimeStatus(item) {
+  return [item.version || 'unknown', item.id === 'system' && 'system npm', !item.valid && 'invalid or missing',
+    item.current && 'current', item.previous && 'previous', item.running && 'running', item.protected && 'protected']
+    .filter(Boolean).join(' · ');
+}
+function candidates(list, operation, selector) {
+  let items = list.runtimes;
+  if (selector !== undefined) {
+    if (selector === 'system' || RUNTIME.test(selector)) items = items.filter(item => item.id === selector);
+    else {
+      const version = stable(selector.replace(/^v/, ''));
+      items = items.filter(item => item.version === version);
+    }
+    if (!items.length) fail('runtime not installed; see codex-termux manage list');
+    if (items.length > 1) fail(`ambiguous version; specify one runtime ID: ${items.map(item => item.id).join(', ')}`);
+    const [item] = items;
+    if (!item.valid) fail('runtime missing or unsafe; check ownership, architecture and package versions');
+    if (operation === 'delete' && item.protected) fail('cannot delete a current, system, running or unverified runtime');
+    return items;
+  }
+  return items.filter(item => operation === 'delete' ? !item.protected : item.valid && !item.current);
+}
+function printInventory(data, arch, systemLauncher, format, selector) {
+  const list = inventory(data, arch, systemLauncher);
+  if (format === 'json') console.log(JSON.stringify(list));
+  else if (format === 'text') {
+    if (uiPretty()) uiReport('Installed Codex runtimes', list.runtimes.map(item =>
+      [item.id, runtimeStatus(item), !item.valid ? 'warning' : item.current ? 'success' : 'value']));
+    else for (const item of list.runtimes) console.log(`${item.id}\t${runtimeStatus(item)}`);
+  } else if (format === 'switch' || format === 'delete') {
+    for (const item of candidates(list, format, selector)) {
+      console.log([item.id, runtimeStatus(item), list.current, list.previous || '-'].join('\t'));
+    }
+  } else fail('unknown inventory format');
+}
+function requireSelection(data, expected) {
+  const old = selection(data);
+  if (old.current !== expected.current || (expected.previous !== undefined && old.previous !== expected.previous)) {
+    fail('runtime selection changed; review codex-termux manage list and retry');
+  }
+  return old;
+}
+function probeInstalled(data, id, arch, systemLauncher, options, deps) {
+  const item = installedRuntime(data, id, arch, systemLauncher);
+  const home = fs.mkdtempSync(path.join(data, '.probe-'));
+  try {
+    probe(item.launcher, options.node || process.execPath, cleanEnv(home), item.version, deps.run || cp.spawnSync);
+    return item;
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}
+function activate(data, old, item, total) {
+  progress(total, total, 'Activating Codex');
+  requireSelection(data, old);
+  if (item.id !== old.current) writeSelection(data, item.id, old.current);
+  return { version: item.version, previous: old.current };
 }
 async function install(data, meta, options = {}, deps = {}) {
   const run = deps.run || cp.spawnSync;
   const node = options.node || process.execPath;
   return withLock(data, async () => {
+    progress(1, 4, 'Checking available runtimes');
     const old = selection(data);
+    if (options.expectedCurrent !== undefined) {
+      requireSelection(data, { current: options.expectedCurrent });
+      if (old.current !== 'system' && !newer(meta.version, idVersion(old.current))) {
+        fail('automatic update requires a newer version');
+      }
+      // The explicit check already verified the registry's latest metadata.
+      // Reuse an exact local pair before downloading any more packages.
+      for (const id of new Set([old.previous, ...managedIDs(data)])) {
+        if (!id.startsWith(`v${meta.version}-`)) continue;
+        let item;
+        try { item = probeInstalled(data, id, meta.arch, null, options, deps); }
+        catch (_) { continue; }
+        return { ...activate(data, old, item, 4), reused: true };
+      }
+    }
+    if (options.npm === '') fail('npm is required to install Codex; run codex-termux setup');
+    if (options.verifyRegistry) await metadata(meta.version, meta.arch);
     const runtimes = path.join(data, 'runtimes'); privateDir(runtimes);
     const work = fs.mkdtempSync(path.join(data, '.install-'));
     const stage = path.join(work, 'prefix'), home = path.join(work, 'home');
@@ -298,19 +502,22 @@ async function install(data, meta, options = {}, deps = {}) {
         '--fetch-retries=1', '--fetch-timeout=30000',
         `@openai/codex@${meta.version}`, `${meta.native}@${meta.alias}`];
       // Explicit native alias + --force admits the Linux build on Android. Scripts stay disabled.
+      progress(2, 4, 'Installing npm packages');
       const result = run(npm, args, { cwd: work, env, encoding: 'utf8', timeout: 300000, maxBuffer: 1024 * 1024 });
       if (result.error || result.status !== 0) fail('npm install failed or timed out; active runtime was not changed');
-      let launcher = validatePackage(stage, meta);
-      probe(launcher, node, env, meta.version, run);
+      progress(3, 4, 'Validating Codex');
+      probe(validatePackage(stage, meta), node, env, meta.version, run);
       const id = `v${meta.version}-${crypto.randomBytes(8).toString('hex')}`;
-      destination = path.join(runtimes, id);
-      fs.renameSync(stage, destination);
-      launcher = validatePackage(destination, meta);
-      probe(launcher, node, env, meta.version, run);
+      const target = path.join(runtimes, id);
+      if (entryExists(target)) fail('runtime ID collision');
+      fs.renameSync(stage, target);
+      destination = target;
       atomic(path.join(destination, 'identity.json'), JSON.stringify({ schema_version: 1, version: meta.version, arch: meta.arch }) + '\n');
-      writeSelection(data, id, old.current);
+      const item = installedRuntime(data, id, meta.arch);
+      probe(item.launcher, node, env, meta.version, run);
+      const activated = activate(data, old, item, 4);
       destination = undefined; // Activated runtimes are never automatically removed.
-      return { version: meta.version, previous: old.current };
+      return activated;
     } finally {
       if (destination) fs.rmSync(destination, { recursive: true, force: true });
       fs.rmSync(work, { recursive: true, force: true });
@@ -321,21 +528,80 @@ async function rollback(data, systemLauncher, options = {}, deps = {}) {
   return withLock(data, async () => {
     const old = selection(data);
     if (old.previous === '-') fail('no previous selection is recorded');
-    let launcher;
-    if (old.previous === 'system') {
-      if (!systemLauncher) fail('original npm launcher is unavailable; no selection changed');
-      launcher = systemLauncher;
-    } else {
-      const root = path.join(data, 'runtimes', old.previous);
-      privateDir(root);
-      launcher = path.join(root, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+    progress(1, 2, 'Validating previous runtime');
+    const item = probeInstalled(data, old.previous, options.arch || process.arch, systemLauncher, options, deps);
+    return activate(data, old, item, 2);
+  });
+}
+async function switchRuntime(data, arch, systemLauncher, id, expected, options = {}, deps = {}) {
+  return withLock(data, () => {
+    const old = requireSelection(data, expected);
+    progress(1, 2, 'Validating runtime');
+    const item = probeInstalled(data, id, arch, systemLauncher, options, deps);
+    return activate(data, old, item, 2);
+  });
+}
+function checkDeleteTree(root) {
+  const dirs = [root], device = fs.lstatSync(root, { bigint: true }).dev, executables = [];
+  while (dirs.length) {
+    const parent = dirs.pop();
+    for (const name of fs.readdirSync(parent)) {
+      const entry = path.join(parent, name);
+      const st = fs.lstatSync(entry, { bigint: true });
+      if (parent === root && !['identity.json', 'node_modules'].includes(name)) fail('unexpected files in runtime directory');
+      if (st.uid !== BigInt(process.getuid()) || st.dev !== device) fail('unowned runtime entry');
+      if (st.isSymbolicLink()) {
+        if (entry !== path.join(root, 'node_modules/.bin/codex') || fs.readlinkSync(entry) !== '../@openai/codex/bin/codex.js') {
+          fail('unexpected symlink in runtime directory');
+        }
+      } else {
+        if ((!st.isDirectory() && !st.isFile()) || (st.mode & 0o022n)) fail('unsafe runtime entry');
+        if (st.isDirectory()) dirs.push(entry);
+        // Include helpers (code mode, voice, search) even after Codex exits.
+        else if (st.mode & 0o111n) executables.push(`${st.dev}:${st.ino}`);
+      }
     }
-    const home = fs.mkdtempSync(path.join(data, '.probe-'));
+  }
+  return executables;
+}
+function requireUnused(data, item) {
+  let running;
+  const executables = checkDeleteTree(item.root);
+  try { running = runtimeUse(data)(item, executables); }
+  catch (_) { fail('cannot verify runtime usage; inspect managed server state and process visibility'); }
+  if (running) fail('cannot delete a running runtime');
+}
+async function deleteRuntime(data, arch, id, expected) {
+  return withLock(data, () => {
+    progress(1, 2, 'Checking runtime usage');
+    const old = requireSelection(data, expected);
+    if (id === 'system' || id === old.current) fail('cannot delete the current or system runtime');
+    const item = installedRuntime(data, id, arch);
+    requireUnused(data, item);
+    progress(2, 2, 'Removing runtime');
+    const staging = fs.mkdtempSync(path.join(data, '.delete-'));
+    const moved = path.join(staging, id);
+    let detached = false;
     try {
-      const v = probe(launcher, options.node || process.execPath, cleanEnv(home), undefined, deps.run || cp.spawnSync);
-      writeSelection(data, old.previous, old.current);
-      return { version: v };
-    } finally { fs.rmSync(home, { recursive: true, force: true }); }
+      fs.renameSync(item.root, moved);
+      detached = true;
+      // Recheck after detaching. No new launcher can resolve the old path.
+      const relocated = file => path.join(moved, path.relative(item.root, file));
+      requireUnused(data, { root: moved, launcher: relocated(item.launcher), binary: relocated(item.binary) });
+      requireSelection(data, old);
+      if (id === old.previous) writeSelection(data, old.current, '-');
+    } catch (error) {
+      try {
+        if (detached) {
+          if (entryExists(item.root)) fail('runtime path occupied');
+          fs.renameSync(moved, item.root);
+        }
+        fs.rmdirSync(staging);
+      } catch (_) { fail(`runtime recovery required; inspect ${path.basename(staging)} in the private data directory`); }
+      throw error;
+    }
+    try { fs.rmSync(moved, { recursive: true }); fs.rmdirSync(staging); }
+    catch (_) { fail(`runtime detached; cleanup incomplete in ${path.basename(staging)} in the private data directory`); }
   });
 }
 function allowHosts(extra) {
@@ -431,10 +697,9 @@ function runtimeIdentity(command, version) {
   // For npm launches validate the exact native pairing and include its identity.
   if (command.length === 2 && path.basename(command[1]) === 'codex.js') {
     const root = path.resolve(path.dirname(command[1]), '../../../..');
-    const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-    validatePackage(root, { version, arch, native: `@openai/codex-linux-${arch}`, alias: `npm:@openai/codex@${version}-linux-${arch}` });
-    const triple = arch === 'arm64' ? 'aarch64' : 'x86_64';
-    const binary = path.join(root, 'node_modules', '@openai', `codex-linux-${arch}`, 'vendor', `${triple}-unknown-linux-musl`, 'bin', 'codex');
+    const arch = process.arch;
+    validatePackage(root, packageMeta(version, arch));
+    const binary = nativeBinary(root, arch);
     const s = fs.statSync(binary);
     entries.push([fs.realpathSync(binary), s.dev, s.ino, s.size, s.mtimeMs]);
   }
@@ -816,6 +1081,7 @@ async function main(args) {
   }
   if (action === 'check-update') {
     const [cache, arch, json, installed] = rest;
+    progress(1, 1, 'Checking for Codex updates');
     const meta = await checkUpdate(cache, arch);
     if (!meta) fail('an update check is already active; review check.lock if a prior check was killed');
     if (json === 'json') console.log(JSON.stringify({ schema_version: 1, installed: installed || null, latest: meta.version,
@@ -823,21 +1089,34 @@ async function main(args) {
     else console.log(meta.version);
     return;
   }
+  if (action === 'inventory') return printInventory(...rest);
+  if (action === 'switch' || action === 'delete') {
+    const [data, arch, system, id, current, previous] = rest;
+    if (rest.length !== 6 || !(RUNTIME.test(id) || id === 'system')) fail('invalid runtime selection');
+    if (action === 'delete') {
+      await deleteRuntime(data, arch, id, { current, previous });
+      humanLine(`Deleted Codex runtime ${id}.`, 'success');
+    } else {
+      const result = await switchRuntime(data, arch, system, id, { current, previous });
+      humanLine(`Activated Codex ${result.version} (${id}).`, 'success');
+    }
+    return;
+  }
   if (action === 'install') {
-    const [data, arch, requested, npm] = rest;
-    const meta = await metadata(requested, arch);
-    const result = await install(data, meta, { npm });
-    humanLine(`Activated Codex ${result.version}. Previous runtime retained.`, 'success'); return;
+    const [data, arch, requested, npm, expectedCurrent] = rest;
+    const result = await install(data, packageMeta(requested, arch), { npm, expectedCurrent, verifyRegistry: true });
+    humanLine(`Activated ${result.reused ? 'installed ' : ''}Codex ${result.version}. Previous runtime retained.`, 'success'); return;
   }
   if (action === 'rollback') {
-    const [data, system] = rest;
-    const result = await rollback(data, system);
+    const [data, system, arch] = rest;
+    const result = await rollback(data, system, { arch });
     humanLine(`Activated previous Codex runtime (${result.version}).`, 'success'); return;
   }
   fail('unknown internal operation');
 }
 module.exports = { stable, newer, privateDir, readRegular, atomic, selection, metadata, checkUpdate,
-  cleanEnv, probe, validatePackage, install, rollback, allowHosts, authority, proxy,
+  cleanEnv, probe, validatePackage, install, rollback, inventory, candidates, switchRuntime, deleteRuntime,
+  allowHosts, authority, proxy,
   authLogSnapshot, authLogEvidence, checkAuthLog, websocketCheck, authenticatedServer, runitConnect, main };
 if (require.main === module || module.id === '[stdin]') {
   main(process.argv.slice(2)).catch(error => { humanLine(error.message, 'error', 2, `codex-termux: ${error.message}`); process.exitCode = 1; });

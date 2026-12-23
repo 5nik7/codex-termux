@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0 — 2026-12-23
+
+- Avoid the Android `openat2` crash in Codex 0.180.0 interactive clients.
+  This launch-only workaround suppresses client diagnostic files and the
+  embedded diagnostics database. Codex may warn about the logging override.
+- Add `manage list [--json]`, `manage switch`, and `manage delete` with
+  `remove` and `rm` aliases. Choose by version, exact ID or optional fzf.
+  Bash and Zsh Tab insert the selected ID without executing the command.
+- **Behavior change** — `manage update` activates newer stable releases
+  without a prompt, including in scripts. Interactive `--check` offers to
+  install with a default of Yes. Use `--check --json` for unattended reports.
+  Reuse an installed, validated copy before downloading another.
+- Add responsive progress bars and spinners for wrapper maintenance,
+  diagnostics and package operations. Set `progress=none` to disable them.
+
 ## 0.4.5 — 2026-12-01
 
 - Add opt-in Dots fzf-tab coloring across the Zsh completion tree, including
